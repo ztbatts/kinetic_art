@@ -132,3 +132,61 @@ coil current integrated exactly within each step.
 
 `physics.py` and `coil.py` have no graphics dependency, and the flux calculation
 already accepts any 3D magnet pose. Run the checks with `python test_physics.py`.
+
+## Sliding-mass pendulum (separate simulator)
+
+```
+python slider_app.py
+```
+
+or double-click `run_slider.bat`. No pin is driven. A brass slug slides along a
+track on one link (link 2 by default), pushed by an idealized linear actuator, and
+the links swing in response, the way a swing responds to a child standing up and
+squatting. Choose 1-3 links and which one carries the slug.
+
+| Input | Action |
+| --- | --- |
+| ← / → (or A / D) | Push the slug toward the host link's tail / head at full voltage |
+| Hold left click, move left / right | The slug follows the mouse along the bar at the bottom |
+| M | Mouse mode: drag the slug on the link itself instead of the bar |
+| P | Auto pump on or off |
+| F | When nothing is driving it, let the slug slide freely instead of holding still |
+| T | Trail of the last link's tip |
+| Space, R, H, S | Pause, reset (hang and nudge), hang at rest, save to `slider_config.json` |
+
+Open a saved design with `python slider_app.py slider_config.json`.
+
+**How the slug adds energy.** Sliding along its track, the slug pushes no pin
+directly. It changes the link's balance and inertia. The swing tugs on the slug
+along the track (centrifugal force plus gravity). Pulling the slug in against a
+strong tug, and letting it out when the tug is weak, does net work on the swing:
+the work per cycle is minus the loop integral of the tug over the slug's position.
+The auto pump does exactly that: it sends the slug to the tail end while the tug is
+above its running average and to the head end while it is below. It holds still
+once the energy above rest passes "Stop above". This pumps at the swing's own
+frequency (gravity along the track) and at twice it (centrifugal force), like a
+child on a swing.
+
+**Period readouts.** Under each link: its period now, and with the slug at either
+end. A host pinned at its middle, with the track centred on the pin, gives the same
+period at both ends. There the slug acts by tipping the link's balance, not by
+changing its period.
+
+**Model.**
+- **Equations:** absolute link angles plus the slug position, from Kane's method.
+  They are checked against an independent Euler-Lagrange calculation in
+  `test_slider.py`.
+- **Slug:** a brass block in the same 16 × 8 mm pocket as the hidden weights, so its
+  length follows from its mass. A track inside the wood (offset under 1 cm) is cut
+  as a channel, and the wood removed is subtracted from the link. A larger offset
+  means an outside rail and no channel.
+- **End stops:** the slug stops dead at each end, an inelastic knock that the
+  readout counts. Controllers aim 4 mm short of the ends.
+- **Actuator:** set by its stall force, no-load speed and rated voltage, with
+  back-EMF and no inductance. A lead screw would barely be backdrivable; here the
+  slug is held in place by a 500 Hz position servo instead. The power readout is
+  electrical input, including the winding's resistive heat.
+- **Friction and drag:** viscous pin friction, viscous track friction, and the
+  same air drag on the links as the first simulator.
+- **Time step:** 2 ms, against 1 ms in the first simulator, so it keeps up in real
+  time. The actuator's stiff electrical damping is integrated exactly.
