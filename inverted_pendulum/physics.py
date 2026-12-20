@@ -1,4 +1,6 @@
-"""Rigid-body dynamics of a planar N-link pendulum driven by a DC motor at its base.
+"""Rigid-body dynamics of a planar N-link pendulum.
+
+Link 1 can be driven by a DC motor at its pin, by a magnet and coil (coil.py), or both.
 
 Conventions
 -----------
@@ -21,10 +23,13 @@ import json
 
 import numpy as np
 
+from coil import CoilCircuit, CoilDrive
+
 GRAVITY = 9.81
 LINK_WIDTH = 0.02  # m, in the plane of motion
 LINK_DEPTH = 0.01  # m, out of plane
 HARDWOOD_DENSITY = 700.0  # kg/m^3 (oak/maple/walnut are roughly 600-750)
+AIR_DENSITY = 1.2
 MAX_LINKS = 5
 MIN_LENGTH, MAX_LENGTH = 0.04, 0.50
 
@@ -77,7 +82,9 @@ class Config:
         default_factory=lambda: [Link(0.36), Link(0.28), Link(0.20)]
     )
     motor: Motor = field(default_factory=Motor)
-    joint_friction: float = 2e-4  # viscous, N*m*s/rad, same at every joint
+    joint_friction: float = 5e-5  # viscous, N*m*s/rad, same at every joint
+    drag_coefficient: float = 1.5  # air drag on the links' 1 cm edges; 0 disables
+    coil: CoilDrive = field(default_factory=CoilDrive)
 
     def __post_init__(self):
         if not 1 <= len(self.links) <= MAX_LINKS:
@@ -89,8 +96,9 @@ class Config:
                 raise ValueError("pin locations must be between 0 and 1")
         if min(self.motor.stall_torque, self.motor.max_rpm, self.motor.rated_voltage) <= 0:
             raise ValueError("motor parameters must be positive")
-        if self.joint_friction < 0:
-            raise ValueError("joint friction cannot be negative")
+        if min(self.joint_friction, self.drag_coefficient) < 0:
+            raise ValueError("friction and drag cannot be negative")
+        self.coil.validate()
 
     def save(self, path):
         with open(path, "w") as f:
@@ -102,6 +110,7 @@ class Config:
             data = json.load(f)
         data["links"] = [Link(**link) for link in data["links"]]
         data["motor"] = Motor(**data["motor"])
+        data["coil"] = CoilDrive(**data.get("coil", {}))
         return cls(**data)
 
 
@@ -110,6 +119,7 @@ class Pendulum:
         n = len(config.links)
         self.theta = np.zeros(n) if theta is None else np.array(theta, float)
         self.omega = np.zeros(n) if omega is None else np.array(omega, float)
+        self.circuit = None
         self.configure(config)
 
     def configure(self, config):
@@ -125,7 +135,15 @@ class Pendulum:
         # Signed distances along each link, from its parent pin:
         self.to_com = (0.5 - parent) * length
         self.to_child = (child - parent) * length
+        self._add_coil_drive(config.coil, links[0])
         outboard = np.array([self.mass[i + 1 :].sum() for i in range(n)])
+
+        # Sample points along each link for air drag: distance from the parent pin,
+        # and drag force per (m/s)^2 for the stretch of link each one represents.
+        x, w = np.polynomial.legendre.leggauss(6)
+        self.drag_at = ((x + 1) / 2 - parent[:, None]) * length[:, None]
+        self.drag_factor = (0.5 * AIR_DENSITY * config.drag_coefficient * LINK_DEPTH
+                            * length[:, None] * w / 2)
 
         # First mass moment of each link, carrying everything beyond it as a
         # point mass at its child pin. Zero means gravity exerts no torque.
@@ -142,6 +160,25 @@ class Pendulum:
         E = np.eye(n) - np.eye(n, k=-1)
         self.D = config.joint_friction * E.T @ E
 
+    def _add_coil_drive(self, coil, link):
+        """Put the magnet's mass in link 1 and set up the coil circuit."""
+        if not coil.installed:
+            self.circuit = None
+            return
+        tip = link.length * ((1 - link.parent_pin) if coil.at_head else link.parent_pin)
+        magnet = coil.magnet_mass
+        at = (tip - coil.magnet_length / 2) * (1 if coil.at_head else -1)
+        wood, com = self.mass[0], self.to_com[0]
+        total = wood + magnet
+        self.inertia[0] += (wood * magnet / total * (at - com) ** 2
+                            + magnet * (0.75 * coil.magnet_diameter**2 + coil.magnet_length**2) / 12)
+        self.to_com[0] = (wood * com + magnet * at) / total
+        self.mass[0] = total
+        if self.circuit is None:
+            self.circuit = CoilCircuit(coil, tip)
+        else:
+            self.circuit.configure(coil, tip)
+
     # --- dynamics -----------------------------------------------------------
 
     def mass_matrix(self, theta):
@@ -153,25 +190,40 @@ class Pendulum:
         rhs = GRAVITY * self.G * np.sin(theta) - (self.H * np.sin(diff)) @ omega**2
         return np.linalg.solve(self.H * np.cos(diff), rhs)
 
+    def air_drag(self):
+        """Torque on each link angle from quasi-steady drag normal to each link."""
+        normal = np.stack([-np.cos(self.theta), -np.sin(self.theta)], axis=1)
+        pin_velocity = np.cumsum((self.to_child * self.omega)[:, None] * normal, axis=0)
+        pin_velocity = np.vstack([np.zeros(2), pin_velocity[:-1]])
+        speed = (pin_velocity * normal).sum(1)[:, None] + self.drag_at * self.omega[:, None]
+        force = -self.drag_factor * np.abs(speed) * speed
+        total = force.sum(1)[:, None] * normal
+        beyond = total.sum(0) - np.cumsum(total, axis=0)  # carried through the child pin
+        return (force * self.drag_at).sum(1) + self.to_child * (beyond * normal).sum(1)
+
     def _drive_and_damp(self, voltage, dt):
         """Exactly integrate M*domega/dt = torque - D*omega with theta held fixed.
+
+        Coil torque and air drag are gentle, so they are held constant over dt.
 
         Back-EMF on a short, light link is very stiff (time constants of tens of
         microseconds), which would make a plain explicit integrator blow up.
         """
         D = self.D
-        torque = 0.0
+        torque = self.air_drag()
+        if self.circuit:
+            torque[0] += self.circuit.advance(self.theta[0], self.omega[0], dt)
         if voltage is not None:
             motor = self.config.motor
             D = D.copy()
             D[0, 0] += motor.k**2 / motor.resistance
-            torque = motor.k * voltage / motor.resistance
+            torque[0] += motor.k * voltage / motor.resistance
         # With M = L*L^T and z = L^T*omega: dz/dt = f - S*z, S symmetric.
         L_inv = np.linalg.inv(np.linalg.cholesky(self.mass_matrix(self.theta)))
         rate, Q = np.linalg.eigh(L_inv @ D @ L_inv.T)
         rate = np.maximum(rate, 1e-12)
         z = Q.T @ np.linalg.solve(L_inv.T, self.omega)
-        f = Q.T @ L_inv[:, 0] * torque
+        f = Q.T @ (L_inv @ torque)
         z = z * np.exp(-rate * dt) - f * np.expm1(-rate * dt) / rate
         self.omega = L_inv.T @ (Q @ z)
 
@@ -190,6 +242,8 @@ class Pendulum:
         self.theta = th + dt / 6 * (om + 2 * om2 + 2 * om3 + om4)
         self.omega = om + dt / 6 * (a1 + 2 * a2 + 2 * a3 + a4)
 
+        if self.circuit:
+            self.circuit.update_switch(self.circuit.phi(self.theta[0]), self.omega[0], dt)
         self._drive_and_damp(voltage, dt / 2)
 
     # --- readouts -----------------------------------------------------------
