@@ -267,6 +267,94 @@ def test_no_push_above_speed_limit():
     assert p.circuit.pushes == 0
 
 
+def test_push_then_coast_until_slow():
+    p = coil_pendulum(max_rpm=50, resume_rpm=20)
+    pushed = []
+    for rpm in (10, 40, 60, 40, 30, 15, 40):
+        before = p.circuit.pushes
+        speed = rpm * 2 * np.pi / 60
+        p.circuit.update_switch(-0.01, speed, 1e-3)
+        p.circuit.previous_phi = -0.01
+        p.circuit.pushes, p.circuit.pulse_left = before, 0.0
+        p.circuit.update_switch(0.01, speed, 1e-3)
+        pushed.append(p.circuit.pulse_left > 0)
+        p.circuit.previous_phi = None
+    assert pushed == [True, True, False, False, False, True, True], pushed
+
+
+def test_hidden_weights_match_sliced_link():
+    """Mass, balance and inertia against a link cut into thin slices by hand."""
+    link = Link(0.4, 0.56, 0.97, tail_weight=0.06, head_weight=0.02)
+    magnet = 0.02
+    n = 400000
+    x = (np.arange(n) + 0.5) * link.length / n
+    tail = (x > 0.02) & (x < 0.02 + 0.06 / (8500 * 0.016 * 0.008))
+    head = (x < 0.4 - 0.005) & (x > 0.4 - 0.005 - 0.02 / (8500 * 0.016 * 0.008))
+    brass = tail | head
+    dx = link.length / n
+    wood = 700 * (0.02 * 0.01 - brass * 0.016 * 0.008) * dx
+    metal = 8500 * brass * 0.016 * 0.008 * dx
+    mass = (wood + metal).sum()
+    com = ((wood + metal) * x).sum() / mass
+    across = (700 * 0.01 * 0.02**3 / 12 + brass * (8500 - 700) * 0.008 * 0.016**3 / 12) * dx
+    inertia = ((wood + metal) * (x - com) ** 2 + across).sum()
+    assert np.allclose(link.balance((magnet, 0)), (mass, com, inertia), rtol=1e-4)
+
+
+def test_weights_that_do_not_fit():
+    link = Link(0.10, tail_weight=0.2)
+    try:
+        Config([link])
+        raise AssertionError("accepted a weight longer than its link")
+    except ValueError:
+        pass
+    link.fit_weights()
+    Config([link])
+
+
+def test_periods_and_exchange_time():
+    """Link 2 alone, then a matched pair handing over its energy in T / (2 * coupling)."""
+    cfg = Config([Link(0.40, 0.5, 0.95), Link(0.45, 0.42)], joint_friction=0, drag_coefficient=0)
+    e, L = 0.08 * 0.45, 0.45
+    plain = 2 * np.pi * np.sqrt(((L**2 + 0.02**2) / 12 + e**2) / (9.81 * e))
+    assert np.isclose(Pendulum(cfg).natural_periods()[1], plain)
+
+    lo, hi = 0.55, 0.95  # slide link 1's pin until the periods match, tail-heavy
+    for _ in range(60):
+        cfg.links[0].parent_pin = (lo + hi) / 2
+        p = Pendulum(cfg)
+        slow = p.G[0] > 0 or p.natural_periods()[0] > p.natural_periods()[1]
+        lo, hi = ((lo + hi) / 2, hi) if slow else (lo, (lo + hi) / 2)
+    period = p.natural_periods()[1]
+    p.hang()
+    rest = p.theta.copy()
+    p.theta[0] += 0.05
+    expected = period / (2 * p.couplings()[0])
+    steps = int(2 * expected / 1e-3)
+    trace = np.empty((steps, 2))
+    for i in range(steps):
+        p.step(None)
+        trace[i] = p.theta - rest
+    window = int(period / 1e-3)
+    envelope = np.array([np.abs(trace[i:i + window, 0]).max() for i in range(0, steps - window, 20)])
+    handover = envelope.argmin() * 0.02 + period / 2
+    assert envelope.min() < 0.1 * 0.05, envelope.min()
+    assert np.isclose(handover, expected, rtol=0.15), (handover, expected)
+
+
+def test_coil_starts_from_rest():
+    for start_pulse, moves in ((0.15, True), (0.0, False)):
+        cfg = Config([Link(0.44, 0.68)], coil=CoilDrive(True, gap=0.003, angle=np.radians(1),
+                                                        start_pulse=start_pulse))
+        p = Pendulum(cfg)
+        p.hang()
+        biggest = 0.0
+        for _ in range(8000):
+            p.step(None)
+            biggest = max(biggest, abs(p.theta[0]))
+        assert (biggest > 0.1) == moves, (start_pulse, biggest)
+
+
 def test_old_config_files_still_load():
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "c.json")

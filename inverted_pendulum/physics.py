@@ -30,6 +30,11 @@ LINK_WIDTH = 0.02  # m, in the plane of motion
 LINK_DEPTH = 0.01  # m, out of plane
 HARDWOOD_DENSITY = 700.0  # kg/m^3 (oak/maple/walnut are roughly 600-750)
 AIR_DENSITY = 1.2
+# Hidden weights: brass slugs let into a pocket that leaves 2 mm (width) and 1 mm
+# (depth) of wood all round, and 5 mm at the end of the link.
+WEIGHT_DENSITY = 8500.0
+WEIGHT_SECTION = (LINK_WIDTH - 0.004) * (LINK_DEPTH - 0.002)
+WEIGHT_CAP = 0.005
 MAX_LINKS = 5
 MIN_LENGTH, MAX_LENGTH = 0.04, 0.50
 
@@ -39,6 +44,8 @@ class Link:
     length: float = 0.30
     parent_pin: float = 0.35  # where this link is pinned to its parent
     child_pin: float = 0.90  # where the next link is pinned to this one
+    tail_weight: float = 0.0  # kg of brass hidden in each end
+    head_weight: float = 0.0
 
     @property
     def mass(self):
@@ -48,6 +55,38 @@ class Link:
     def inertia(self):
         """About the centre of mass, for rotation in the plane."""
         return self.mass * (self.length**2 + LINK_WIDTH**2) / 12
+
+    def weight_spans(self, magnet=(0.0, 0.0)):
+        """(start, end) of the tail and head weights, measured from the tail.
+
+        magnet gives the magnet's length at the tail and head. A weight sits just
+        inboard of it.
+        """
+        tail, head = max(WEIGHT_CAP, magnet[0]), max(WEIGHT_CAP, magnet[1])
+        per_metre = WEIGHT_DENSITY * WEIGHT_SECTION
+        return ((tail, tail + self.tail_weight / per_metre),
+                (self.length - head - self.head_weight / per_metre, self.length - head))
+
+    def fit_weights(self, magnet=(0.0, 0.0)):
+        """Shrink the weights if they would not fit inside the link."""
+        room = self.length - max(WEIGHT_CAP, magnet[0]) - max(WEIGHT_CAP, magnet[1])
+        wanted = (self.tail_weight + self.head_weight) / (WEIGHT_DENSITY * WEIGHT_SECTION)
+        if wanted > room:
+            shrink = max(room, 0) / wanted * (1 - 1e-9)
+            self.tail_weight *= shrink
+            self.head_weight *= shrink
+
+    def balance(self, magnet=(0.0, 0.0)):
+        """(mass, centre of mass from the tail, inertia about it) with weights."""
+        parts = [(self.mass, self.length / 2, self.inertia)]
+        for start, end in self.weight_spans(magnet):
+            # Brass replaces wood, so count only the extra density.
+            extra = (WEIGHT_DENSITY - HARDWOOD_DENSITY) * WEIGHT_SECTION * (end - start)
+            size = (end - start) ** 2 + (LINK_WIDTH - 0.004) ** 2
+            parts.append((extra, (start + end) / 2, extra * size / 12))
+        mass = sum(m for m, _, _ in parts)
+        com = sum(m * at for m, at, _ in parts) / mass
+        return mass, com, sum(i + m * (at - com) ** 2 for m, at, i in parts)
 
 
 @dataclass
@@ -92,6 +131,8 @@ class Config:
         for link in self.links:
             if not MIN_LENGTH <= link.length <= MAX_LENGTH:
                 raise ValueError(f"link length {link.length} m is out of range")
+            if min(link.tail_weight, link.head_weight) < 0:
+                raise ValueError("weights cannot be negative")
             if not (0 <= link.parent_pin <= 1 and 0 <= link.child_pin <= 1):
                 raise ValueError("pin locations must be between 0 and 1")
         if min(self.motor.stall_torque, self.motor.max_rpm, self.motor.rated_voltage) <= 0:
@@ -99,6 +140,17 @@ class Config:
         if min(self.joint_friction, self.drag_coefficient) < 0:
             raise ValueError("friction and drag cannot be negative")
         self.coil.validate()
+        for i, link in enumerate(self.links):
+            tail, head = link.weight_spans(self.magnet_in(i))
+            if tail[1] > head[0]:
+                raise ValueError(f"link {i + 1}: hidden weights do not fit")
+
+    def magnet_in(self, i):
+        """Length of magnet in the (tail, head) of link i."""
+        if i > 0 or not self.coil.installed:
+            return 0.0, 0.0
+        length = self.coil.magnet_length
+        return (0.0, length) if self.coil.at_head else (length, 0.0)
 
     def save(self, path):
         with open(path, "w") as f:
@@ -130,10 +182,10 @@ class Pendulum:
         length = np.array([l.length for l in links])
         parent = np.array([l.parent_pin for l in links])
         child = np.array([l.child_pin for l in links])
-        self.mass = np.array([l.mass for l in links])
-        self.inertia = np.array([l.inertia for l in links])
+        self.mass, com, self.inertia = np.array(
+            [l.balance(config.magnet_in(i)) for i, l in enumerate(links)]).T
         # Signed distances along each link, from its parent pin:
-        self.to_com = (0.5 - parent) * length
+        self.to_com = com - parent * length
         self.to_child = (child - parent) * length
         self._add_coil_drive(config.coil, links[0])
         outboard = np.array([self.mass[i + 1 :].sum() for i in range(n)])
@@ -253,6 +305,26 @@ class Pendulum:
         u = np.stack([-np.sin(self.theta), np.cos(self.theta)], axis=1)
         steps = self.to_child[:, None] * u
         return np.vstack([np.zeros(2), np.cumsum(steps, axis=0)[:-1]])
+
+    def natural_periods(self):
+        """Each link's small-swing period (s) with every other link held at a fixed
+        angle. Infinite for a perfectly balanced link."""
+        with np.errstate(divide="ignore"):
+            return 2 * np.pi * np.sqrt(np.diag(self.H) / (GRAVITY * np.abs(self.G)))
+
+    def couplings(self):
+        """Strength (0-1) with which each link and the next drive each other.
+
+        For two links with equal periods T, a small-swing exchange of energy takes
+        about T / coupling.
+        """
+        d = np.diag(self.H)
+        return np.abs(np.diag(self.H, 1)) / np.sqrt(d[:-1] * d[1:])
+
+    def hang(self):
+        """Settle at rest in the lowest position."""
+        self.theta = np.where(self.G > 0, np.pi, 0.0)
+        self.omega = np.zeros_like(self.theta)
 
     def energy(self):
         kinetic = 0.5 * self.omega @ self.mass_matrix(self.theta) @ self.omega

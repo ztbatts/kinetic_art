@@ -36,7 +36,8 @@ class CoilDrive:
     remanence: float = 1.30  # tesla; N42 is about 1.28-1.32, N52 about 1.43-1.48
     # Coil: a round winding aimed at the base pin.
     gap: float = 0.005  # magnet face to nearest winding at closest approach
-    angle: float = 0.0  # position around the base pin, rad, from straight down
+    angle: float = 0.0175  # position around the base pin, rad, from straight down;
+    # 1 degree off centre so the start pulse can tip a resting magnet off
     inner_diameter: float = 0.010
     outer_diameter: float = 0.030
     height: float = 0.012
@@ -50,6 +51,11 @@ class CoilDrive:
     diode_drop: float = 0.7
     pulse: float = 0.040  # s, longest push after the magnet passes the coil
     max_rpm: float = 40.0  # no push if link 1 is already faster than this
+    # After a pass faster than max_rpm, coast until a pass slower than this. At or
+    # above max_rpm it has no effect: every pass below max_rpm gets a push.
+    resume_rpm: float = 200.0
+    start_pulse: float = 0.150  # s, pulse to wake it from rest; 0 disables
+    start_after: float = 3.0  # s without a pass before trying a start pulse
 
     def validate(self):
         positive = ("magnet_diameter", "magnet_length", "remanence", "gap", "inner_diameter",
@@ -59,8 +65,8 @@ class CoilDrive:
                 raise ValueError(f"coil drive: {name} must be positive")
         if self.outer_diameter <= self.inner_diameter:
             raise ValueError("coil drive: outer diameter must exceed inner diameter")
-        if min(self.diode_drop, self.pulse, self.max_rpm) < 0:
-            raise ValueError("coil drive: diode drop, pulse and max rpm cannot be negative")
+        if min(self.diode_drop, self.pulse, self.max_rpm, self.resume_rpm, self.start_pulse, self.start_after) < 0:
+            raise ValueError("coil drive: diode drop, pulses, speeds and start delay cannot be negative")
         if self.winding_turns < 1:
             raise ValueError("coil drive: no room for a single turn")
 
@@ -187,6 +193,8 @@ class CoilCircuit:
         self.powered = True  # lets the user turn the supply off
         self.pulse_left = 0.0
         self.pushes = 0
+        self.since_pass = 0.0
+        self.coasting = False
         self.supply_energy = 0.0
         self.emf = 0.0
         self.previous_phi = None
@@ -213,15 +221,29 @@ class CoilCircuit:
         return np.sign(phi) * np.interp(abs(phi), self.phi_table, self.slope_table)
 
     def update_switch(self, phi, omega, dt):
-        """Start a push as the magnet passes the coil, unless it is already fast."""
+        """Push as the magnet passes the coil, unless it is already fast.
+
+        With no pass for a while, try a longer start pulse. A resting magnet is in
+        unstable equilibrium over the energised coil, so any offset tips it off.
+        """
         previous, self.previous_phi = self.previous_phi, phi
         self.pulse_left = max(0.0, self.pulse_left - dt)
+        self.since_pass += dt
         if not self.powered:
-            self.pulse_left = 0.0
+            self.pulse_left = self.since_pass = 0.0
         elif previous is not None and previous * phi <= 0 and previous != phi and abs(phi - previous) < 1:
-            fast = abs(omega) > self.drive.max_rpm * 2 * np.pi / 60
-            self.pulse_left = 0.0 if fast else self.drive.pulse
-            self.pushes += not fast
+            rpm = abs(omega) * 60 / (2 * np.pi)
+            if rpm > self.drive.max_rpm:
+                self.coasting = True
+            elif rpm <= min(self.drive.resume_rpm, self.drive.max_rpm):
+                self.coasting = False
+            self.pulse_left = 0.0 if self.coasting else self.drive.pulse
+            self.pushes += not self.coasting
+            self.since_pass = 0.0
+        elif self.drive.start_pulse and self.since_pass > self.drive.start_after:
+            self.pulse_left = self.drive.start_pulse
+            self.pushes += 1
+            self.since_pass = 0.0
 
     def advance(self, theta, omega, dt):
         """Advance the current by dt with the link held fixed; return mean torque."""

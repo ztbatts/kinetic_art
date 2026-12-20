@@ -28,15 +28,17 @@ INK, MUTED, TRACK, ACCENT = (52, 44, 38), (128, 118, 108), (218, 210, 198), (176
 WOODS = [(150, 98, 60), (196, 148, 98), (120, 74, 48), (214, 176, 128), (168, 112, 72)]
 POST = (104, 78, 58)
 COPPER, COPPER_HOT, STEEL = (184, 115, 72), (255, 150, 40), (150, 154, 160)
+BRASS = (206, 172, 84)  # hidden weights are drawn so you can see them
 
 
 def demo_config():
-    """Two links and a coil that keep themselves moving. See README."""
+    """Two links that trade energy back and forth, kept going by the coil. See README."""
     return Config(
-        [Link(0.44, 0.68, 0.93), Link(0.33, 0.40, 0.90)],
-        coil=CoilDrive(installed=True, magnet_length=0.020, gap=0.004, outer_diameter=0.040,
-                       height=0.020, wire_diameter=0.40e-3, voltage=9.0, pulse=0.030,
-                       max_rpm=51),
+        [Link(0.43, 0.692, 0.97, tail_weight=0.024),
+         Link(0.39, 0.41, 0.90, tail_weight=0.020, head_weight=0.020)],
+        coil=CoilDrive(installed=True, magnet_length=0.020, gap=0.003, outer_diameter=0.040,
+                       height=0.020, wire_diameter=0.40e-3, voltage=5.0, pulse=0.030,
+                       max_rpm=42),
     )
 
 
@@ -92,6 +94,8 @@ class App:
         self.voltage = None
         self.message, self.message_time = "", 0.0
         self.sim = None
+        self.scroll = 0  # left panel, for designs with many links
+        self.panel_height = 0
         self.build_sliders()
         self.reset()
         self.coil_power = 0.0  # running average, W
@@ -120,7 +124,7 @@ class App:
         self.build_sliders()
 
     def build_sliders(self):
-        motor, pct = self.config.motor, lambda v: f"{v * 100:.0f}%"
+        motor, pct = self.config.motor, lambda v: f"{v * 100:.1f}%"
         self.groups = [
             ("Hand / motor (left click)", [
                 attr_slider("Stall torque", 0.05, 2.0, motor, "stall_torque", lambda v: f"{v:.2f} N·m", 0.01),
@@ -135,10 +139,12 @@ class App:
         for i, link in enumerate(self.config.links):
             sliders = [
                 attr_slider("Length", MIN_LENGTH, MAX_LENGTH, link, "length", lambda v: f"{v * 100:.0f} cm", 0.01),
-                attr_slider("Parent pin", 0, 1, link, "parent_pin", pct, 0.01),
+                attr_slider("Parent pin", 0, 1, link, "parent_pin", pct, 0.005),
             ]
             if i < self.count - 1:
-                sliders.append(attr_slider("Child pin", 0, 1, link, "child_pin", pct, 0.01))
+                sliders.append(attr_slider("Child pin", 0, 1, link, "child_pin", pct, 0.005))
+            for label, name in (("Tail weight", "tail_weight"), ("Head weight", "head_weight")):
+                sliders.append(attr_slider(label, 0, 0.15, link, name, lambda v: f"{v * 1e3:.0f} g", 0.001))
             self.groups.append((f"Link {i + 1}", sliders))
 
         coil = self.config.coil
@@ -171,7 +177,11 @@ class App:
                     attr_slider("Supply", 1, 24, coil, "voltage", lambda v: f"{v:.1f} V", 0.1),
                     Slider("Pulse", 1, 150, lambda: coil.pulse * 1e3,
                            lambda v: setattr(coil, "pulse", v / 1e3), lambda v: f"{v:.0f} ms", 1),
+                    Slider("Start pulse", 0, 500, lambda: coil.start_pulse * 1e3,
+                           lambda v: setattr(coil, "start_pulse", v / 1e3), lambda v: f"{v:.0f} ms", 10),
                     attr_slider("Push below", 0, 200, coil, "max_rpm", lambda v: f"{v:.0f} rpm", 1),
+                    attr_slider("Resume below", 0, 200, coil, "resume_rpm",
+                                lambda v: f"{v:.0f} rpm" if v < coil.max_rpm else "always", 1),
                 ]),
             ]
 
@@ -225,6 +235,8 @@ class App:
                 self.reset()
             elif event.key == pygame.K_s:
                 self.save()
+            elif event.key == pygame.K_h:
+                self.sim.hang()
             elif event.key == pygame.K_c and self.sim.circuit:
                 self.sim.circuit.powered = not self.sim.circuit.powered
         elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
@@ -236,6 +248,8 @@ class App:
                         if s.rect.inflate(16, 4).collidepoint(event.pos):
                             self.dragging = s
                 self.drag(event.pos[0])
+        elif event.type == pygame.MOUSEWHEEL and pygame.mouse.get_pos()[0] < PANEL:
+            self.scroll -= 40 * event.y  # clamped when drawn
         elif event.type == pygame.MOUSEMOTION:
             self.drag(event.pos[0])
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
@@ -250,6 +264,8 @@ class App:
             coil = self.config.coil  # keep the winding physically possible
             coil.outer_diameter = max(coil.outer_diameter, coil.inner_diameter + 4.5 * coil.wire_diameter)
             coil.height = max(coil.height, 2.5 * coil.wire_diameter)
+            for i, link in enumerate(self.config.links):
+                link.fit_weights(self.config.magnet_in(i))
             self.sim.configure(self.config)
 
     def update(self, elapsed):
@@ -305,6 +321,11 @@ class App:
                 inset = along * half * (0.5 + abs(k))
                 pygame.draw.aaline(self.screen, dark, tail + inset + across * half * k,
                                    head - inset + across * half * k)
+            for start, end in link.weight_spans(self.config.magnet_in(i)):
+                if end - start > 1e-6:
+                    a, b = tail + along * start * scale, tail + along * end * scale
+                    side = across * half * 0.8
+                    self.polygon([a + side, b + side, b - side, a - side], BRASS)
             if i == 0 and self.config.coil.installed:
                 self.draw_coil_and_magnet(base, scale, along, across)
         for pin in joints:
@@ -334,7 +355,9 @@ class App:
     def draw_panel(self):
         h = self.screen.get_height()
         pygame.draw.rect(self.screen, PANEL_BG, (0, 0, PANEL, h))
-        x, y, w = 16, 12, PANEL - 32
+        self.scroll = int(np.clip(self.scroll, 0, max(0, self.panel_height - h)))
+        x, y, w = 16, 12 - self.scroll, PANEL - 32
+        periods, couplings = self.sim.natural_periods(), self.sim.couplings()
         hold = self.sim.G * GRAVITY
         for title, sliders in self.groups:
             self.screen.blit(self.bold.render(title, True, INK), (x, y))
@@ -347,11 +370,21 @@ class App:
             for s in sliders:
                 s.draw(self.screen, self.font, x, y, w)
                 y += 21
+            if title.startswith("Link "):
+                i = int(title[5:]) - 1
+                period = f"{periods[i]:.2f} s" if periods[i] < 60 else "balanced"
+                self.screen.blit(self.font.render(f"Period {period}", True, INK), (x, y))
+                if i < self.count - 1:
+                    text = self.font.render(f"coupling to next {couplings[i]:.2f}", True, INK)
+                    self.screen.blit(text, (x + w - text.get_width(), y))
+                y += 21
             y += 7
         status = self.message if self.message_time > 0 else "Paused" if self.paused else ""
-        y = max(y, h - 88)
+        self.panel_height = y + self.scroll + 110
+        y = max(y, h - 110)
         for text, color in [(status, ACCENT), ("Hold left click: link 1 follows the cursor", MUTED),
-                            ("Space: pause   R: reset   S: save   C: coil power", MUTED)]:
+                            ("Space: pause   R: reset   H: hang at rest", MUTED),
+                            ("C: coil power   S: save", MUTED)]:
             self.screen.blit(self.font.render(text, True, color), (x, y))
             y += 22
 

@@ -1,0 +1,48 @@
+{
+  "links": [
+    {
+      "length": 0.4,
+      "parent_pin": 0.591,
+      "child_pin": 0.97,
+      "tail_weight": 0.036,
+      "head_weight": 0.0
+    },
+    {
+      "length": 0.31,
+      "parent_pin": 0.468,
+      "child_pin": 0.9,
+      "tail_weight": 0.0,
+      "head_weight": 0.0
+    }
+  ],
+  "motor": {
+    "stall_torque": 0.4,
+    "max_rpm": 90.0,
+    "rated_voltage": 6.0
+  },
+  "joint_friction": 5e-05,
+  "drag_coefficient": 1.5,
+  "coil": {
+    "installed": true,
+    "at_head": false,
+    "magnet_diameter": 0.008,
+    "magnet_length": 0.02,
+    "remanence": 1.3,
+    "gap": 0.003,
+    "angle": 0.0175,
+    "inner_diameter": 0.01,
+    "outer_diameter": 0.04,
+    "height": 0.02,
+    "wire_diameter": 0.0004,
+    "turns": null,
+    "resistance": null,
+    "inductance": null,
+    "voltage": 9.0,
+    "diode_drop": 0.7,
+    "pulse": 0.03,
+    "max_rpm": 66,
+    "resume_rpm": 40,
+    "start_pulse": 0.15,
+    "start_after": 3.0
+  }
+}
