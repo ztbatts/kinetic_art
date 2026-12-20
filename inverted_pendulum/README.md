@@ -7,6 +7,9 @@ pip install -r requirements.txt
 python app.py
 ```
 
+On Windows you can instead double-click `run.bat`, which also installs the
+requirements the first time.
+
 Hold the **left mouse button** to power the motor. Link 1 turns toward the
 cursor, with voltage proportional to the angle between them (full voltage at 45°
 or more). Release to cut power and let it coast.
