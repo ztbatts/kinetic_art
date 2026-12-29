@@ -212,3 +212,55 @@ changing its period.
   same air drag on the links as the first simulator.
 - **Time step:** 2 ms, against 1 ms in the first simulator, so it keeps up in real
   time. The actuator's stiff electrical damping is integrated exactly.
+
+## Tilting sliding-mass pendulum (separate simulator)
+
+```
+python tilt_app.py
+```
+
+or double-click `run_tilt.bat`. The sliding-mass mechanism is mounted on a board that
+a slow motor turns about a horizontal axis. Leaning the board back by an angle φ
+leaves only g·cos φ in the plane the links swing in, so every period stretches by
+1/√cos φ: 1.4 times at 60°, 2 times at 75°, 3.4 times at 85°.
+
+The world axes are +X into the page, +Y left and +Z up. Joint 1 turns about +Y.
+Positive φ leans the top away from the viewer.
+
+| Link | What it is | Turned by |
+| --- | --- | --- |
+| Ground | two posts | |
+| Link 1 | the frame (board) | the tilt motor, at joint 1 |
+| Links 2 and 3 | the swinging links (1-3 of them) | nothing |
+| Slug | slides along link 3 by default | the slug's motor |
+
+All the sliding-mass controls above still work, with these added:
+
+| Input | Action |
+| --- | --- |
+| ↑ / ↓ | Tilt back / forward while held |
+| "Target" slider | Go to a tilt angle, from -90° to +90° |
+| 0 | Return to upright |
+| V | View square-on to the board, or as seen from the front |
+
+S saves to `tilt_config.json`. Files saved by `slider_app.py` open here too, with the
+default frame and tilt motor.
+
+**Model** (`tilt.py`)
+- The tilt is a full degree of freedom, not just a change of g. The swing feels
+  centrifugal force up and down the board, and joint 1 feels the weight, Coriolis
+  torque and changing inertia of the links. "Load on joint 1" shows the torque that
+  the tilt motor must hold or lift.
+- `test_tilt.py` checks the equations against a separate calculation that places
+  point masses in 3D.
+- The frame is a rectangular board. With its axis pin at 50% it is balanced and only
+  adds inertia to joint 1. The links stack in front of it with 2 mm gaps.
+- The tilt drive uses the same gearmotor model as the slug, with torque and angle in
+  place of force and travel. The default is a self-locking worm gearmotor, so it holds
+  any tilt without power. Its figures are rough estimates: check a datasheet.
+- A servo ramps to the target at "Tilt speed", then cuts the power once the gears
+  hold. It stops within 1° of the target.
+- Not modelled: air drag from the tilting motion itself, the links or board hitting
+  the ground, and pin friction that depends on load. The last one matters for a
+  real build: near flat, the links' weight rests sideways on their pins while
+  gravity in the plane is at its weakest, so dry friction could stop the swing.

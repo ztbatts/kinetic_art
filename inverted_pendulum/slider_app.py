@@ -36,10 +36,22 @@ GROOVE = (92, 62, 40)
 class SliderApp(app.App):
     """Reuses the drawing helpers of the first app; everything else is new."""
 
+    title = "Sliding-mass pendulum"
+    save_path = DEFAULT_SAVE
+    first_link = 1  # number of the first swinging link
+    squash = 1.0  # vertical foreshortening of the mechanism on screen
+    help_lines = [
+        "← / →: push the slug toward tail / head",
+        "Hold left click: mouse moves the slug",
+        "P: auto pump   F: free slug   M: mouse mode",
+        "Space: pause   R: reset   H: hang   T: trail",
+        "S: save",
+    ]
+
     def __init__(self, config, size=(1360, 760)):
         pygame.init()
         self.screen = pygame.display.set_mode(size, pygame.RESIZABLE)
-        pygame.display.set_caption("Sliding-mass pendulum")
+        pygame.display.set_caption(self.title)
         self.font = pygame.font.SysFont("segoeui,helveticaneue,arial", 14)
         self.bold = pygame.font.SysFont("segoeui,helveticaneue,arial", 14, bold=True)
         self.config = config
@@ -72,9 +84,15 @@ class SliderApp(app.App):
 
     # --- setup ----------------------------------------------------------------
 
+    def make_sim(self):
+        return SlidingPendulum(self.config)
+
+    def step_sim(self):
+        self.sim.step(self.voltage, DT)
+
     def reset(self):
-        """Hang at rest, then give link 1 a small push to pump from."""
-        self.sim = SlidingPendulum(self.config)
+        """Hang at rest, then give the first link a small push to pump from."""
+        self.sim = self.make_sim()
         self.sim.hang()
         self.sim.theta[0] += 0.3
         self.after_jump()
@@ -99,7 +117,7 @@ class SliderApp(app.App):
         self.build_sliders()
 
     def set_host(self, value):
-        host = int(round(value)) - 1
+        host = int(round(value)) - self.first_link
         if host != self.config.host:
             self.config.host = host
             self.sim.s = None
@@ -115,7 +133,8 @@ class SliderApp(app.App):
             attr_slider("Friction", 0, 5e-4, cfg, "joint_friction", lambda v: f"{v * 1000:.2f} mN·m·s", 1e-5),
             attr_slider("Air drag", 0, 3, cfg, "drag_coefficient", lambda v: f"Cd {v:.1f}", 0.1),
             Slider("Links", 1, MAX_LINKS, lambda: self.count, self.set_count, str, 1),
-            Slider("Slug on link", 1, max(self.count, 1.001), lambda: cfg.host + 1, self.set_host,
+            Slider("Slug on link", self.first_link, self.first_link - 1 + max(self.count, 1.001),
+                   lambda: cfg.host + self.first_link, self.set_host,
                    lambda v: str(int(v)), 1),
         ])]
         for i, link in enumerate(cfg.links):
@@ -127,7 +146,7 @@ class SliderApp(app.App):
                 sliders.append(attr_slider("Child pin", 0, 1, link, "child_pin", pct, 0.005))
             for label, name in (("Tail weight", "tail_weight"), ("Head weight", "head_weight")):
                 sliders.append(attr_slider(label, 0, 0.15, link, name, lambda v: f"{v * 1e3:.0f} g", 0.001))
-            self.groups.append((f"Link {i + 1}", sliders))
+            self.groups.append((f"Link {i + self.first_link}", sliders))
 
         self.right_groups = [
             ("Slug (brass)", [
@@ -206,7 +225,7 @@ class SliderApp(app.App):
         sim, (mx, my) = self.sim, pygame.mouse.get_pos()
         if self.grab_mode:
             base, scale = self.view()
-            cursor = np.array([mx - base[0], base[1] - my]) / scale
+            cursor = np.array([mx - base[0], (base[1] - my) / self.squash]) / scale
             th = sim.theta[sim.host]
             margin = min(END_MARGIN, (sim.hi - sim.lo) / 4)
             return float(np.clip((cursor - sim.joints()[sim.host]) @ (-np.sin(th), np.cos(th)),
@@ -219,8 +238,8 @@ class SliderApp(app.App):
     # --- input and simulation -------------------------------------------------
 
     def save(self):
-        self.config.save(DEFAULT_SAVE)
-        self.message, self.message_time = f"Saved {DEFAULT_SAVE.name}", 2.0
+        self.config.save(self.save_path)
+        self.message, self.message_time = f"Saved {self.save_path.name}", 2.0
 
     def handle(self, event):
         if event.type == pygame.QUIT:
@@ -320,7 +339,7 @@ class SliderApp(app.App):
                     self.hold = self.target
                 self.voltage = None if self.target is None else servo_voltage(self.target, sim.s, rated)
             used = sim.supply_energy
-            sim.step(self.voltage, DT)
+            self.step_sim()
             self.power += ((sim.supply_energy - used) / DT - self.power) * DT / 10
             steps += 1
             if self.trail_on and steps % 5 == 0:
@@ -333,15 +352,19 @@ class SliderApp(app.App):
 
     # --- drawing --------------------------------------------------------------
 
+    def draw_base(self, scene, base, scale):
+        half = LINK_WIDTH / 2 * scale
+        pygame.draw.rect(self.screen, POST, (base[0] - half * 0.8, base[1], half * 1.6,
+                                             scene.bottom - FADER_HEIGHT - base[1]))
+        self.disc(base, half * 1.5, POST)
+
     def draw_scene(self):
         scene = self.scene_rect()
         base, scale = self.view()
         half = LINK_WIDTH / 2 * scale
         self.screen.fill(WALL)
-        pygame.draw.rect(self.screen, POST, (base[0] - half * 0.8, base[1], half * 1.6,
-                                             scene.bottom - FADER_HEIGHT - base[1]))
-        self.disc(base, half * 1.5, POST)
-        to_px = lambda p: base + np.asarray(p) * (scale, -scale)
+        self.draw_base(scene, base, scale)
+        to_px = lambda p: base + np.asarray(p) * (scale, -scale * self.squash)
 
         if len(self.trail) > 1:
             points = [to_px(p) for p in self.trail]
@@ -355,6 +378,7 @@ class SliderApp(app.App):
         for i, (link, th, pin) in enumerate(zip(self.config.links, sim.theta, joints)):
             along = np.array([-np.sin(th), -np.cos(th)])
             across = np.array([-along[1], along[0]])  # the link's left on screen
+            along, across = along * (1, self.squash), across * (1, self.squash)
             tail = pin - along * link.parent_pin * link.length * scale
             head = tail + along * link.length * scale
             color = WOODS[i]
@@ -424,7 +448,7 @@ class SliderApp(app.App):
         for title, sliders in self.groups:
             self.screen.blit(self.bold.render(title, True, INK), (x, y))
             if title.startswith("Link "):
-                i = int(title[5:]) - 1
+                i = int(title[5:]) - self.first_link
                 mass = sim.link_mass[i] + (self.config.slug.mass if i == sim.host else 0)
                 side = self.font.render(f"{mass * 1000:.0f} g" + (" with slug" if i == sim.host else ""),
                                         True, MUTED)
@@ -444,14 +468,11 @@ class SliderApp(app.App):
                 y += 21
             y += 7
         status = self.message if self.message_time > 0 else "Paused" if self.paused else ""
-        self.panel_height = y + self.scroll + 140
-        y = max(y, h - 140)
-        for text, color in [(status, ACCENT),
-                            ("← / →: push the slug toward tail / head", MUTED),
-                            ("Hold left click: mouse moves the slug", MUTED),
-                            ("P: auto pump   F: free slug   M: mouse mode", MUTED),
-                            ("Space: pause   R: reset   H: hang   T: trail", MUTED),
-                            ("S: save", MUTED)]:
+        lines = [(status, ACCENT)] + [(text, MUTED) for text in self.help_lines]
+        footer = 22 * len(lines) + 8
+        self.panel_height = y + self.scroll + footer
+        y = max(y, h - footer)
+        for text, color in lines:
             self.screen.blit(self.font.render(text, True, color), (x, y))
             y += 22
 
@@ -469,17 +490,25 @@ class SliderApp(app.App):
                 y += 21
             y += 7
 
-        sim, slug, act = self.sim, self.config.slug, self.config.actuator
         self.screen.blit(self.bold.render("As built", True, INK), (x, y))
-        y = self.draw_rows([
+        y = self.draw_rows(self.built_rows(), x, y + 21, w) + 7
+        self.screen.blit(self.bold.render("Live", True, INK), (x, y))
+        y = self.draw_rows(self.live_rows(), x, y + 21, w)
+        self.right_height = y + self.right_scroll + 12
+
+    def built_rows(self):
+        sim, slug, act = self.sim, self.config.slug, self.config.actuator
+        return [
             ("Slug length", f"{slug.length * 1e3:.0f} mm, travel {(sim.hi - sim.lo) * 1e3:.0f} mm"),
             ("Track", "hidden channel" if slug.hidden else "outside rail"),
             ("Top speed, push", f"{act.max_speed * 1e3:.0f} mm/s, {act.stall_force * act.efficiency:.1f} N"),
             ("Rotor feels like", f"{act.reflected_mass:.2f} kg at the slug"),
             ("Swing can push slug", "no (self-locking)" if act.self_locking else "yes"),
             ("Winding", f"{act.resistance:.1f} Ω, stall {act.rated_voltage / act.resistance:.2f} A"),
-        ], x, y + 21, w) + 7
-        self.screen.blit(self.bold.render("Live", True, INK), (x, y))
+        ]
+
+    def live_rows(self):
+        sim = self.sim
         rows = [
             ("Slug driven by", self.source),
             ("Slug position", f"{(sim.s - sim.lo) * 1e3:.0f} of {(sim.hi - sim.lo) * 1e3:.0f} mm"),
@@ -490,9 +519,8 @@ class SliderApp(app.App):
             ("Energy above rest", f"{sim.energy_above_rest() * 1e3:.0f} mJ"),
             ("End-stop knocks", f"{sim.knocks}"),
         ]
-        rows += [(f"Link {i + 1} speed", f"{w_ * 60 / (2 * np.pi):+.0f} rpm") for i, w_ in enumerate(sim.omega)]
-        y = self.draw_rows(rows, x, y + 21, w)
-        self.right_height = y + self.right_scroll + 12
+        return rows + [(f"Link {i + self.first_link} speed", f"{w * 60 / (2 * np.pi):+.0f} rpm")
+                       for i, w in enumerate(sim.omega)]
 
     def draw(self):
         self.draw_scene()

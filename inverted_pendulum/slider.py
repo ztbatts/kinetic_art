@@ -232,14 +232,18 @@ def host_properties(link, slug):
 
 
 class SlidingPendulum:
+    """Coordinates are (link angles, slug position, then any a subclass adds)."""
+
+    gravity = GRAVITY  # m/s^2, in the plane of motion
+
     def __init__(self, config, theta=None, s=None):
         n = len(config.links)
         self.theta = np.zeros(n) if theta is None else np.array(theta, float)
         self.omega = np.zeros(n)
         self.s, self.sdot = None, 0.0
-        self.supply_energy = 0.0  # J drawn by the actuator
+        self.drawn = [0.0]  # J of electricity taken by each drive; the slug's is first
+        self.held = [False]  # drives held by friction in their transmission
         self.knocks = 0  # times the slug hit an end of its track
-        self.stuck = False  # held by friction in the transmission
         self.configure(config)
         self.s = float(np.clip((self.lo + self.hi) / 2 if s is None else s, self.lo, self.hi))
 
@@ -287,6 +291,28 @@ class SlidingPendulum:
         self.D = np.zeros((n + 1, n + 1))
         self.D[:n, :n] = config.joint_friction * E.T @ E
         self.D[n, n] = config.track_friction
+        self.drives = [(n, config.actuator)]  # (coordinate, actuator)
+
+    @property
+    def supply_energy(self):
+        """J drawn by the slug's motor."""
+        return self.drawn[0]
+
+    @property
+    def stuck(self):
+        return self.held[0]
+
+    def _pose(self):
+        return np.array([*self.theta, self.s])  # np.r_ is slow
+
+    def _speeds(self):
+        return np.array([*self.omega, self.sdot])
+
+    def _set_pose(self, q):
+        self.theta, self.s = q[:self.n], float(q[self.n])
+
+    def _set_speeds(self, v):
+        self.omega, self.sdot = v[:self.n], float(v[self.n])
 
     # --- dynamics -----------------------------------------------------------
 
@@ -296,8 +322,8 @@ class SlidingPendulum:
         r[-1] = s
         return self.inboard + self.own * r[:, None], self.own * self.body_e[:, None]
 
-    def terms(self, theta, s, omega, sdot):
-        """Mass matrix and the generalized force from gravity and inertia."""
+    def _kinematics(self, theta, s, omega, sdot):
+        """Jacobian rows of each body's centre, and its acceleration at q'' = 0."""
         n, host = self.n, self.host
         sin, cos = np.sin(theta), np.cos(theta)
         A, E = self._levers(s)
@@ -314,7 +340,12 @@ class SlidingPendulum:
         c = 2 * sdot * omega[host]  # Coriolis on the slug
         bx[n] -= c * cos[host]
         by[n] -= c * sin[host]
-        m = self.body_m
+        return Jx, Jy, bx, by
+
+    def terms(self, theta, s, omega, sdot):
+        """Mass matrix and the generalized force from gravity and inertia."""
+        n, m = self.n, self.body_m
+        Jx, Jy, bx, by = self._kinematics(theta, s, omega, sdot)
         M = (Jx.T * m) @ Jx + (Jy.T * m) @ Jy
         M[self.diag, self.diag] += self.rot_inertia
         M[n, n] += self.rotor_mass
@@ -322,10 +353,16 @@ class SlidingPendulum:
         return M, Q
 
     def mass_matrix(self):
-        return self.terms(self.theta, self.s, self.omega, self.sdot)[0]
+        return self._terms_now()[0]
+
+    def _terms_now(self):
+        return self._terms_at(self._pose(), self._speeds())
+
+    def _terms_at(self, q, v):
+        return self.terms(q[:-1], q[-1], v[:-1], v[-1])
 
     def _accel(self, q, v):
-        M, Q = self.terms(q[:-1], q[-1], v[:-1], v[-1])
+        M, Q = self._terms_at(q, v)
         return np.linalg.solve(M, Q)
 
     def air_drag(self):
@@ -339,19 +376,19 @@ class SlidingPendulum:
         beyond = total.sum(0) - np.cumsum(total, axis=0)
         return (force * self.drag_at).sum(1) + self.to_child * (beyond * normal).sum(1)
 
-    def _drive_and_damp(self, voltage, dt):
+    def _drive_and_damp(self, voltages, dt):
         """Exactly integrate M dv/dt = f - D v with the pose held fixed.
 
         Back-EMF on a light slug is very stiff, so it is not left to RK4.
         """
-        n, D = self.n, self.D
-        f = np.r_[self.air_drag(), 0.0]
-        a = self.config.actuator
-        if voltage is not None:
-            D = D.copy()
-            D[n, n] += a.k**2 / a.resistance
-            f[n] += a.k * voltage / a.resistance
-        v = np.r_[self.omega, self.sdot]
+        D = self.D.copy()
+        f = np.zeros(len(D))
+        f[:self.n] = self.air_drag()
+        for (i, a), voltage in zip(self.drives, voltages):
+            if voltage is not None:
+                D[i, i] += a.k**2 / a.resistance
+                f[i] += a.k * voltage / a.resistance
+        v = self._speeds()
         L_inv = np.linalg.inv(np.linalg.cholesky(self.mass_matrix()))
         rate, P = np.linalg.eigh(L_inv @ D @ L_inv.T)
         rate = np.maximum(rate, 1e-12)
@@ -359,60 +396,79 @@ class SlidingPendulum:
         g = P.T @ (L_inv @ f)
         z = z * np.exp(-rate * dt) - g * np.expm1(-rate * dt) / rate
         v_new = L_inv.T @ (P @ z)
-        if voltage is not None:
-            mean_speed = (self.sdot + v_new[n]) / 2
-            self.supply_energy += voltage * a.current(voltage, mean_speed) * dt
-        self.omega, self.sdot = v_new[:n], float(v_new[n])
+        for d, ((i, a), voltage) in enumerate(zip(self.drives, voltages)):
+            if voltage is not None:
+                self.drawn[d] += voltage * a.current(voltage, (v[i] + v_new[i]) / 2) * dt
+        self._set_speeds(v_new)
 
     def step(self, voltage, dt=1e-3):
         """Advance by dt. voltage=None leaves the actuator open circuit."""
-        self._drive_and_damp(voltage, dt / 2)
-        q, v = np.r_[self.theta, self.s], np.r_[self.omega, self.sdot]
+        self._advance((voltage,), dt)
+
+    def _advance(self, voltages, dt):
+        start, was_held = self._pose(), list(self.held)
+        self._drive_and_damp(voltages, dt / 2)
+        q, v = self._pose(), self._speeds()
         a1 = self._accel(q, v)
         a2 = self._accel(q + dt / 2 * v, v + dt / 2 * a1)
         a3 = self._accel(q + dt / 2 * (v + dt / 2 * a1), v + dt / 2 * a2)
         a4 = self._accel(q + dt * (v + dt / 2 * a2), v + dt * a3)
-        q = q + dt * v + dt**2 / 6 * (a1 + a2 + a3)
-        v = v + dt / 6 * (a1 + 2 * a2 + 2 * a3 + a4)
-        self.theta, self.s, self.omega, self.sdot = q[:-1], float(q[-1]), v[:-1], float(v[-1])
-        self._drive_and_damp(voltage, dt / 2)
-        self._transmission_friction(voltage, dt)
+        self._set_pose(q + dt * v + dt**2 / 6 * (a1 + a2 + a3))
+        self._set_speeds(v + dt / 6 * (a1 + 2 * a2 + 2 * a3 + a4))
+        self._drive_and_damp(voltages, dt / 2)
+        for d, voltage in enumerate(voltages):
+            self._transmission_friction(d, voltage, dt)
+        pose = self._pose()
+        for (i, _), before, now in zip(self.drives, was_held, self.held):
+            if before and now:  # undo the hair's breadth moved before friction acted
+                pose[i] = start[i]
+        self._set_pose(pose)
         self._end_stops()
 
-    def _transmission_friction(self, voltage, dt):
-        """Coulomb friction in the screw or gears, with sticking.
+    def _load(self, i):
+        """(force the mechanism puts on coordinate i if it is held still,
+        velocity change per unit impulse on i)."""
+        M, Q = self._terms_now()
+        free, response = np.linalg.solve(M, np.array([Q, np.eye(len(Q))[i]]).T).T
+        return free[i] / response[i], response
 
-        Applied as one impulse per step, capped at what would stop the slug
-        relative to its link, so it sticks cleanly instead of chattering.
+    def _transmission_friction(self, d, voltage, dt):
+        """Coulomb friction in drive d's screw or gears, with sticking.
+
+        Applied as one impulse per step, capped at what would stop the drive,
+        so it sticks cleanly instead of chattering.
         """
-        a, n = self.config.actuator, self.n
-        M, Q = self.terms(self.theta, self.s, self.omega, self.sdot)
-        free, response = np.linalg.solve(M, np.c_[Q, np.eye(n + 1)[n]]).T
-        tug = free[n] / response[n]  # load from the swing along the track
-        motor = a.k * a.current(voltage, self.sdot)
-        moving = self.sdot if abs(self.sdot) > 1e-9 else motor + tug
-        overhauling = max(tug * np.sign(moving), 0.0)  # load pushing the slug along
+        i, a = self.drives[d]
+        load, response = self._load(i)
+        v = self._speeds()
+        motor = a.k * a.current(voltage, v[i])
+        moving = v[i] if abs(v[i]) > 1e-9 else motor + load
+        overhauling = max(load * np.sign(moving), 0.0)  # load pushing the drive along
         limit = (a.preload_friction + (1 - a.efficiency) * abs(motor)
                  + (1 - a.backdrive_efficiency) * overhauling)
         if limit <= 0:
-            self.stuck = False
+            self.held[d] = False
             return
-        impulse = float(np.clip(-self.sdot / response[n], -limit * dt, limit * dt))
-        v = np.r_[self.omega, self.sdot] + response * impulse
-        self.stuck = abs(impulse) < limit * dt
-        self.omega, self.sdot = v[:n], float(v[n])
+        impulse = float(np.clip(-v[i] / response[i], -limit * dt, limit * dt))
+        self.held[d] = abs(impulse) < limit * dt
+        self._set_speeds(v + response * impulse)
+
+    def _stop_dead(self, i):
+        """An inelastic knock that brings coordinate i to rest."""
+        v = self._speeds()
+        response = np.linalg.solve(self.mass_matrix(), np.eye(len(v))[i])
+        v = v - response * v[i] / response[i]
+        v[i] = 0.0
+        self._set_speeds(v)
 
     def _end_stops(self):
-        """The slug stops dead at either end of its track (an inelastic knock)."""
-        n = self.n
+        """The slug stops dead at either end of its track."""
         for limit, side in ((self.lo, -1), (self.hi, 1)):
             if side * (self.s - limit) >= 0:
                 self.s = limit
                 if side * self.sdot > 0:
-                    response = np.linalg.solve(self.mass_matrix(), np.eye(n + 1)[n])
-                    v = np.r_[self.omega, self.sdot] - response * self.sdot / response[n]
                     self.knocks += abs(self.sdot) > 0.01  # not just resting contact
-                    self.omega, self.sdot = v[:n], 0.0
+                    self._stop_dead(self.n)
 
     # --- readouts -----------------------------------------------------------
 
@@ -438,14 +494,14 @@ class SlidingPendulum:
         H = self.body_m @ (A**2 + E**2) + self.rot_inertia
         G = np.hypot(*self.gravity_moments(s))
         with np.errstate(divide="ignore"):
-            return 2 * np.pi * np.sqrt(H / (GRAVITY * G))
+            return 2 * np.pi * np.sqrt(H / (self.gravity * G))
 
     def potential(self):
         along, side = self.gravity_moments()
-        return GRAVITY * (along @ np.cos(self.theta) - side @ np.sin(self.theta))
+        return self.gravity * (along @ np.cos(self.theta) - side @ np.sin(self.theta))
 
     def energy(self):
-        v = np.r_[self.omega, self.sdot]
+        v = self._speeds()
         return 0.5 * v @ self.mass_matrix() @ v + self.potential()
 
     def energy_above_rest(self):
@@ -454,8 +510,11 @@ class SlidingPendulum:
         Leaves out the motor rotor's spin, which can hold more energy than the
         swing but cannot be seen.
         """
-        rotor = 0.5 * self.rotor_mass * self.sdot**2
-        return self.energy() - rotor + GRAVITY * np.hypot(*self.gravity_moments()).sum()
+        k = self.n + 1
+        v = np.r_[self.omega, self.sdot]
+        kinetic = 0.5 * (v @ self.mass_matrix()[:k, :k] @ v - self.rotor_mass * self.sdot**2)
+        depth = self.gravity * np.hypot(*self.gravity_moments()).sum()
+        return kinetic + SlidingPendulum.potential(self) + depth
 
     def hang(self):
         """Settle at rest in the lowest position, the slug where it is."""
@@ -469,10 +528,7 @@ class SlidingPendulum:
 
         Centrifugal force and gravity along the track, coupled through the links.
         """
-        M, Q = self.terms(self.theta, self.s, self.omega, self.sdot)
-        free = np.linalg.solve(M, Q)
-        response = np.linalg.solve(M, np.eye(self.n + 1)[self.n])
-        return free[-1] / response[-1]
+        return self._load(self.n)[0]
 
     def actuator_force(self, voltage):
         a = self.config.actuator
