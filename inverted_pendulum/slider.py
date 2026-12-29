@@ -62,18 +62,59 @@ class Slug:
 
 @dataclass
 class Actuator:
-    """Ideal DC linear actuator (or motor and lead screw) with back-EMF.
+    """DC gearmotor driving the slug through a lead screw, or a pinion on a rack.
 
-    Specified at the slug by its stall force and no-load speed at rated voltage.
+    The motor is specified at the gearbox output shaft, as catalogues give it: stall
+    torque and no-load speed at rated voltage. `travel_per_rev` is the screw's lead,
+    or the pinion's pitch circumference. The transmission adds:
+
+    * the rotor's inertia, reflected to the slug as a mass of J * N^2 / r^2, where
+      r = travel_per_rev / 2 pi. This often outweighs the slug itself;
+    * friction: a fixed preload drag, plus a loss of (1 - efficiency) of the motor's
+      force, plus (1 - backdrive_efficiency) of any load that pushes the slug along.
+      A backdrive efficiency of zero or less means self-locking: the swing cannot
+      push the slug, so it holds without power. Fine-lead screws and worm gears
+      behave like this. For a screw, backdrive efficiency is about
+      2 - 1 / efficiency.
     """
 
-    stall_force: float = 3.0  # N
-    max_speed: float = 0.40  # m/s
     rated_voltage: float = 6.0
+    stall_torque: float = 0.06  # N*m at the gearbox output
+    max_rpm: float = 1000.0  # no-load, at the gearbox output
+    gear_ratio: float = 30.0
+    rotor_inertia: float = 1.5e-8  # kg*m^2 of the motor's rotor (an N20 is roughly this)
+    travel_per_rev: float = 0.0251  # m of slug travel per output revolution
+    efficiency: float = 0.9
+    backdrive_efficiency: float = 0.4
+    preload_friction: float = 0.05  # N
+
+    @property
+    def radius(self):
+        """Slug travel per radian of the output shaft (m)."""
+        return self.travel_per_rev / (2 * np.pi)
+
+    @property
+    def max_speed(self):
+        """No-load slug speed (m/s)."""
+        return self.max_rpm * 2 * np.pi / 60 * self.radius
+
+    @property
+    def stall_force(self):
+        """Force on the slug at stall, before transmission losses (N)."""
+        return self.stall_torque / self.radius
+
+    @property
+    def reflected_mass(self):
+        """The rotor's inertia, as felt at the slug (kg)."""
+        return self.rotor_inertia * self.gear_ratio**2 / self.radius**2
+
+    @property
+    def self_locking(self):
+        return self.backdrive_efficiency <= 0
 
     @property
     def k(self):
-        """Force constant (N/A), equal to the back-EMF constant (V*s/m)."""
+        """Force constant at the slug (N/A), equal to the back-EMF constant (V*s/m)."""
         return self.rated_voltage / self.max_speed
 
     @property
@@ -81,8 +122,29 @@ class Actuator:
         return self.k * self.rated_voltage / self.stall_force
 
     def current(self, voltage, speed):
-        """voltage=None is an open circuit: the slug slides freely."""
+        """voltage=None is an open circuit."""
         return 0.0 if voltage is None else (voltage - self.k * speed) / self.resistance
+
+    def validate(self):
+        if min(self.rated_voltage, self.stall_torque, self.max_rpm, self.travel_per_rev) <= 0:
+            raise ValueError("motor and transmission figures must be positive")
+        if self.gear_ratio < 1 or self.rotor_inertia < 0 or self.preload_friction < 0:
+            raise ValueError("gear ratio, rotor inertia or preload out of range")
+        if not 0 < self.efficiency <= 1 or self.backdrive_efficiency > 1:
+            raise ValueError("efficiencies must be at most 1 (and forward above 0)")
+
+
+# Typical catalogue figures; check them against the parts you buy. All use an N20
+# micro gearmotor at 6 V:
+#   Rack 30:1     1000 rpm, pinion of 16 teeth, module 0.5 (25 mm per turn)
+#   Screw 8 mm    3200 rpm (10:1), T8 four-start lead screw with a brass nut
+#   Screw 0.5 mm  1000 rpm, M3 threaded rod: self-locking, like a worm gear
+DRIVES = {
+    "Ideal": Actuator(6.0, 3.0 * 0.01 / (2 * np.pi), 2400.0, 1.0, 0.0, 0.01, 1.0, 1.0, 0.0),
+    "Rack 30:1": Actuator(),
+    "Screw 8 mm": Actuator(6.0, 0.02, 3200.0, 10.0, 1.5e-8, 0.008, 0.6, 0.3, 0.3),
+    "Screw 0.5 mm": Actuator(6.0, 0.06, 1000.0, 30.0, 1.5e-8, 0.0005, 0.25, -2.0, 0.3),
+}
 
 
 @dataclass
@@ -123,9 +185,7 @@ class SlidingConfig:
         lo, hi = self.track_limits()
         if hi - lo < 1e-3:
             raise ValueError("the slug is too long for its track")
-        a = self.actuator
-        if min(a.stall_force, a.max_speed, a.rated_voltage) <= 0:
-            raise ValueError("actuator parameters must be positive")
+        self.actuator.validate()
         if min(self.joint_friction, self.track_friction, self.drag_coefficient) < 0:
             raise ValueError("friction and drag cannot be negative")
 
@@ -146,7 +206,15 @@ class SlidingConfig:
             data = json.load(f)
         data["links"] = [Link(**link) for link in data["links"]]
         data["slug"] = Slug(**data.get("slug", {}))
-        data["actuator"] = Actuator(**data.get("actuator", {}))
+        drive = data.get("actuator", {})
+        if "stall_force" in drive:  # saved before the transmission was modelled
+            ideal = DRIVES["Ideal"]
+            drive = dict(rated_voltage=drive.get("rated_voltage", 6.0),
+                         stall_torque=drive["stall_force"] * ideal.radius,
+                         max_rpm=drive["max_speed"] / ideal.radius * 60 / (2 * np.pi),
+                         gear_ratio=1.0, rotor_inertia=0.0, travel_per_rev=ideal.travel_per_rev,
+                         efficiency=1.0, backdrive_efficiency=1.0, preload_friction=0.0)
+        data["actuator"] = Actuator(**drive)
         return cls(**data)
 
 
@@ -171,6 +239,7 @@ class SlidingPendulum:
         self.s, self.sdot = None, 0.0
         self.supply_energy = 0.0  # J drawn by the actuator
         self.knocks = 0  # times the slug hit an end of its track
+        self.stuck = False  # held by friction in the transmission
         self.configure(config)
         self.s = float(np.clip((self.lo + self.hi) / 2 if s is None else s, self.lo, self.hi))
 
@@ -204,6 +273,7 @@ class SlidingPendulum:
         self.rot_inertia = np.bincount(self.body_link, self.body_I, n)
         self.diag = np.arange(n)
 
+        self.rotor_mass = config.actuator.reflected_mass
         self.lo, self.hi = config.track_limits()
         if self.s is not None:
             self.s = float(np.clip(self.s, self.lo, self.hi))
@@ -247,6 +317,7 @@ class SlidingPendulum:
         m = self.body_m
         M = (Jx.T * m) @ Jx + (Jy.T * m) @ Jy
         M[self.diag, self.diag] += self.rot_inertia
+        M[n, n] += self.rotor_mass
         Q = Jx.T @ (-m * bx) + Jy.T @ (-m * (GRAVITY + by))
         return M, Q
 
@@ -305,7 +376,31 @@ class SlidingPendulum:
         v = v + dt / 6 * (a1 + 2 * a2 + 2 * a3 + a4)
         self.theta, self.s, self.omega, self.sdot = q[:-1], float(q[-1]), v[:-1], float(v[-1])
         self._drive_and_damp(voltage, dt / 2)
+        self._transmission_friction(voltage, dt)
         self._end_stops()
+
+    def _transmission_friction(self, voltage, dt):
+        """Coulomb friction in the screw or gears, with sticking.
+
+        Applied as one impulse per step, capped at what would stop the slug
+        relative to its link, so it sticks cleanly instead of chattering.
+        """
+        a, n = self.config.actuator, self.n
+        M, Q = self.terms(self.theta, self.s, self.omega, self.sdot)
+        free, response = np.linalg.solve(M, np.c_[Q, np.eye(n + 1)[n]]).T
+        tug = free[n] / response[n]  # load from the swing along the track
+        motor = a.k * a.current(voltage, self.sdot)
+        moving = self.sdot if abs(self.sdot) > 1e-9 else motor + tug
+        overhauling = max(tug * np.sign(moving), 0.0)  # load pushing the slug along
+        limit = (a.preload_friction + (1 - a.efficiency) * abs(motor)
+                 + (1 - a.backdrive_efficiency) * overhauling)
+        if limit <= 0:
+            self.stuck = False
+            return
+        impulse = float(np.clip(-self.sdot / response[n], -limit * dt, limit * dt))
+        v = np.r_[self.omega, self.sdot] + response * impulse
+        self.stuck = abs(impulse) < limit * dt
+        self.omega, self.sdot = v[:n], float(v[n])
 
     def _end_stops(self):
         """The slug stops dead at either end of its track (an inelastic knock)."""
@@ -354,8 +449,13 @@ class SlidingPendulum:
         return 0.5 * v @ self.mass_matrix() @ v + self.potential()
 
     def energy_above_rest(self):
-        """Energy above hanging still with the slug where it is now."""
-        return self.energy() + GRAVITY * np.hypot(*self.gravity_moments()).sum()
+        """The swing's energy above hanging still with the slug where it is now.
+
+        Leaves out the motor rotor's spin, which can hold more energy than the
+        swing but cannot be seen.
+        """
+        rotor = 0.5 * self.rotor_mass * self.sdot**2
+        return self.energy() - rotor + GRAVITY * np.hypot(*self.gravity_moments()).sum()
 
     def hang(self):
         """Settle at rest in the lowest position, the slug where it is."""

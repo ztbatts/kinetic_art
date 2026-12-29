@@ -182,9 +182,31 @@ changing its period.
   means an outside rail and no channel.
 - **End stops:** the slug stops dead at each end, an inelastic knock that the
   readout counts. Controllers aim 4 mm short of the ends.
-- **Actuator:** set by its stall force, no-load speed and rated voltage, with
-  back-EMF and no inductance. A lead screw would barely be backdrivable; here the
-  slug is held in place by a 500 Hz position servo instead. The power readout is
+- **Drive:** a DC gearmotor (stall torque and no-load speed at its output shaft,
+  back-EMF, no inductance) turning a lead screw or a pinion on a rack. "Travel per
+  rev" is the screw's lead or the pinion's circumference. The transmission adds two
+  things an ideal actuator lacks:
+  - **Rotor inertia.** The motor's rotor is felt at the slug as a mass
+    J·N²/r², where r is the travel per radian. A geared N20 on a rack feels like
+    0.85 kg at the slug, 14 times the slug itself, so reversing it takes real force.
+  - **Friction with sticking.** There is a fixed preload drag. The motor loses
+    (1 − efficiency) of its force, and the transmission resists
+    (1 − backdrive efficiency) of any load that pushes the slug along.
+    With a backdrive efficiency of zero or less the drive is self-locking: the swing
+    cannot move the slug, so it holds without power, as a fine-lead screw or a worm
+    gear does. For a screw, backdrive efficiency ≈ 2 − 1/efficiency.
+
+  The "Drive" presets are typical catalogue figures, all using an N20 micro gearmotor
+  at 6 V. Check them against the parts you buy. The rotor inertia is an estimate.
+
+  | Preset | Motor | Transmission |
+  | --- | --- | --- |
+  | Ideal | no friction, no rotor | the original idealized actuator |
+  | Rack 30:1 | 1000 rpm | pinion of 16 teeth, module 0.5 |
+  | Screw 8 mm | 3200 rpm (10:1) | T8 four-start screw, brass nut |
+  | Screw 0.5 mm | 1000 rpm | M3 threaded rod, self-locking |
+
+  A 500 Hz position servo drives the motor toward its target. The power readout is
   electrical input, including the winding's resistive heat.
 - **Friction and drag:** viscous pin friction, viscous track friction, and the
   same air drag on the links as the first simulator.

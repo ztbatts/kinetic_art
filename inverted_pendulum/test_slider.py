@@ -7,14 +7,14 @@ import unittest
 import numpy as np
 
 from physics import GRAVITY, Link
-from slider import Actuator, Pump, SlidingConfig, SlidingPendulum, Slug, servo_voltage
+from slider import DRIVES, Actuator, Pump, SlidingConfig, SlidingPendulum, Slug, servo_voltage
 
 
 def three_links(offset=0.004):
     return SlidingConfig(
         [Link(0.35, 0.10, 0.90, tail_weight=0.01), Link(0.30, 0.40, 0.85),
          Link(0.20, 0.30, 1.0, head_weight=0.02)],
-        host=1, slug=Slug(0.05, 0.1, 0.9, offset=offset),
+        host=1, slug=Slug(0.05, 0.1, 0.9, offset=offset), actuator=DRIVES["Ideal"],
         joint_friction=0.0, track_friction=0.0, drag_coefficient=0.0)
 
 
@@ -129,6 +129,7 @@ class Actuation(unittest.TestCase):
     def test_slug_reaches_no_load_speed(self):
         """Host link lying flat on a balanced single link: no gravity along the track."""
         config = SlidingConfig([Link(0.4, 0.5, 0.9)], host=0, slug=Slug(0.03, 0.0, 1.0),
+                               actuator=DRIVES["Ideal"],
                                joint_friction=0, track_friction=0, drag_coefficient=0)
         sim = SlidingPendulum(config, theta=[np.pi / 2])
         sim.s = sim.lo
@@ -146,7 +147,7 @@ class Actuation(unittest.TestCase):
         self.assertAlmostEqual(sim.s, target, delta=0.003)
 
     def test_pump_raises_energy_and_then_holds(self):
-        config = SlidingConfig(drag_coefficient=1.5)
+        config = SlidingConfig(actuator=DRIVES["Ideal"], drag_coefficient=1.5)
         config.pump_energy = 0.08
         sim = SlidingPendulum(config)
         sim.hang()
@@ -173,6 +174,67 @@ class Actuation(unittest.TestCase):
         for i in range(3000):
             sim.step(6.0 if (i // 300) % 2 == 0 else -6.0)
         self.assertGreater(sim.supply_energy, sim.energy() - start)
+
+
+def swinging(drive, steps=3000, voltage=None):
+    """A tilted, swinging pendulum with the slug's motor at `voltage`."""
+    config = SlidingConfig(actuator=drive, joint_friction=0, drag_coefficient=0)
+    sim = SlidingPendulum(config, theta=[2.2, 1.0])
+    start, energies = sim.s, [sim.energy()]
+    for _ in range(steps):
+        sim.step(voltage, 2e-3)
+        energies.append(sim.energy())
+    return sim, start, np.array(energies)
+
+
+class Transmission(unittest.TestCase):
+    def test_reflected_inertia(self):
+        a = DRIVES["Rack 30:1"]
+        r = 0.0251 / (2 * np.pi)
+        self.assertAlmostEqual(a.reflected_mass, 1.5e-8 * 900 / r**2, places=9)
+        self.assertAlmostEqual(a.max_speed, 1000 / 60 * 0.0251, places=9)
+
+    def test_self_locking_screw_holds_without_power(self):
+        sim, start, _ = swinging(DRIVES["Screw 0.5 mm"])
+        self.assertAlmostEqual(sim.s, start, delta=1e-5)  # creeps < 10 um from splitting
+        self.assertTrue(sim.stuck)
+
+    def test_backdrivable_rack_slides_without_power(self):
+        drive = DRIVES["Rack 30:1"]
+        sim, start, energies = swinging(drive)
+        self.assertGreater(abs(sim.s - start), 0.01)
+        self.assertTrue(np.all(np.diff(energies) <= 1e-6))  # friction only takes energy
+
+    def test_powered_screw_reaches_its_speed(self):
+        """Hanging link, slug driven downward: motor, weight and friction balance."""
+        drive = DRIVES["Screw 8 mm"]
+        slug = Slug(0.03, 0.0, 1.0)
+        config = SlidingConfig([Link(0.4, 0.5, 0.9)], host=0, slug=slug,
+                               actuator=drive, track_friction=0, drag_coefficient=0)
+        sim = SlidingPendulum(config, theta=[np.pi])  # hanging, +s points down
+        sim.s = sim.lo
+        for _ in range(250):
+            sim.step(6.0, 1e-3)
+        self.assertAlmostEqual(sim.theta[0], np.pi, delta=1e-6)  # pulls through the pin
+        # eta*F + eta_back*weight = preload, with F = k(V - k v)/R
+        weight = slug.mass * GRAVITY
+        force = (drive.preload_friction - drive.backdrive_efficiency * weight) / drive.efficiency
+        expected = (6.0 - force * drive.resistance / drive.k) / drive.k
+        self.assertAlmostEqual(sim.sdot, expected, delta=0.002)
+
+    def test_old_ideal_actuator_files_load(self):
+        config = SlidingConfig()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "c.json")
+            config.save(path)
+            import json
+            data = json.load(open(path))
+            data["actuator"] = {"stall_force": 3.0, "max_speed": 0.4, "rated_voltage": 6.0}
+            json.dump(data, open(path, "w"))
+            loaded = SlidingConfig.load(path).actuator
+        self.assertAlmostEqual(loaded.stall_force, 3.0)
+        self.assertAlmostEqual(loaded.max_speed, 0.4)
+        self.assertEqual(loaded.reflected_mass, 0.0)
 
 
 class Config(unittest.TestCase):

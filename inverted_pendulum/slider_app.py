@@ -7,6 +7,7 @@ the auto pump do it.
 """
 
 from collections import deque
+from dataclasses import asdict
 import sys
 from pathlib import Path
 
@@ -20,7 +21,7 @@ from app import (
 import app
 from physics import LINK_WIDTH, MAX_LENGTH, MIN_LENGTH, Link
 from slider import (
-    END_MARGIN, MAX_LINKS, SLUG_WIDTH, Pump, SlidingConfig, SlidingPendulum, servo_voltage,
+    DRIVES, END_MARGIN, MAX_LINKS, SLUG_WIDTH, Pump, SlidingConfig, SlidingPendulum, servo_voltage,
 )
 
 DT = 2e-3  # 500 Hz, like a small microcontroller running the actuator
@@ -56,8 +57,8 @@ class SliderApp(app.App):
         self.target = None
         self.source = "holding"
         self.message, self.message_time = "", 0.0
-        self.scroll = 0
-        self.panel_height = 0
+        self.scroll = self.right_scroll = 0
+        self.panel_height = self.right_height = 0
         self.sim = None
         self.pump = Pump()
         self.trail = deque(maxlen=int(TRAIL_SECONDS / DT / 5))
@@ -137,17 +138,46 @@ class SliderApp(app.App):
                 mm_slider("Track offset", -60, 60, slug, "offset", 1, 0),
                 attr_slider("Track friction", 0, 2, cfg, "track_friction", lambda v: f"{v:.2f} N·s/m", 0.01),
             ]),
-            ("Actuator", [
-                attr_slider("Stall force", 0.2, 20, act, "stall_force", lambda v: f"{v:.1f} N", 0.1),
-                Slider("Max speed", 10, 1000, lambda: act.max_speed * 1e3,
-                       lambda v: setattr(act, "max_speed", v / 1e3), lambda v: f"{v:.0f} mm/s", 5),
-                attr_slider("Rated voltage", 1, 24, act, "rated_voltage", lambda v: f"{v:.1f} V", 0.1),
+            ("Drive", [
+                Slider("Preset", 0, len(DRIVES) - 1, self.drive_index, self.set_drive,
+                       lambda v: self.drive_name(), 1),
+                attr_slider("Voltage", 1, 24, act, "rated_voltage", lambda v: f"{v:.1f} V", 0.1),
+                Slider("Stall torque", 1, 500, lambda: act.stall_torque * 1e3,
+                       lambda v: setattr(act, "stall_torque", v / 1e3), lambda v: f"{v:.0f} mN·m", 1),
+                attr_slider("No-load speed", 10, 5000, act, "max_rpm", lambda v: f"{v:.0f} rpm", 10),
+                attr_slider("Gear ratio", 1, 300, act, "gear_ratio", lambda v: f"{v:.0f}:1", 1),
+                Slider("Rotor inertia", 0, 1, lambda: act.rotor_inertia * 1e7,
+                       lambda v: setattr(act, "rotor_inertia", v / 1e7), lambda v: f"{v:.2f} g·cm²", 0.01),
+                Slider("Travel per rev", 0.2, 40, lambda: act.travel_per_rev * 1e3,
+                       lambda v: setattr(act, "travel_per_rev", v / 1e3), lambda v: f"{v:.1f} mm", 0.1),
+                attr_slider("Efficiency", 0.05, 1, act, "efficiency", lambda v: f"{v:.2f}", 0.01),
+                attr_slider("Backdrive eff.", -2, 1, act, "backdrive_efficiency",
+                            lambda v: f"{v:.2f}" + (" (locks)" if v <= 0 else ""), 0.01),
+                attr_slider("Preload drag", 0, 2, act, "preload_friction", lambda v: f"{v:.2f} N", 0.01),
             ]),
             ("Auto pump (P)", [
                 Slider("Stop above", 1, 1000, lambda: cfg.pump_energy * 1e3,
                        lambda v: setattr(cfg, "pump_energy", v / 1e3), lambda v: f"{v:.0f} mJ", 1),
             ]),
         ]
+
+    def drive_index(self):
+        values = asdict(self.config.actuator)
+        for i, drive in enumerate(DRIVES.values()):
+            if asdict(drive) == values:
+                self.last_drive = i
+        return getattr(self, "last_drive", 1)
+
+    def drive_name(self):
+        values = asdict(self.config.actuator)
+        matches = [n for n, d in DRIVES.items() if asdict(d) == values]
+        return matches[0] if matches else "custom"
+
+    def set_drive(self, value):
+        drive = list(DRIVES.values())[int(round(value))]
+        for name, v in asdict(drive).items():
+            setattr(self.config.actuator, name, v)
+        self.last_drive = int(round(value))
 
     # --- geometry -------------------------------------------------------------
 
@@ -227,8 +257,11 @@ class SliderApp(app.App):
                         if s.rect.inflate(16, 4).collidepoint(event.pos):
                             self.dragging = s
                 self.drag(event.pos[0])
-        elif event.type == pygame.MOUSEWHEEL and pygame.mouse.get_pos()[0] < PANEL:
-            self.scroll -= 40 * event.y
+        elif event.type == pygame.MOUSEWHEEL:
+            if pygame.mouse.get_pos()[0] < PANEL:
+                self.scroll -= 40 * event.y
+            elif pygame.mouse.get_pos()[0] >= self.screen.get_width() - RIGHT_PANEL:
+                self.right_scroll -= 40 * event.y
         elif event.type == pygame.MOUSEMOTION:
             self.drag(event.pos[0])
         elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
@@ -424,8 +457,10 @@ class SliderApp(app.App):
 
     def draw_readout(self):
         left = self.screen.get_width() - RIGHT_PANEL
-        pygame.draw.rect(self.screen, PANEL_BG, (left, 0, RIGHT_PANEL, self.screen.get_height()))
-        x, y, w = left + 16, 12, RIGHT_PANEL - 32
+        h = self.screen.get_height()
+        pygame.draw.rect(self.screen, PANEL_BG, (left, 0, RIGHT_PANEL, h))
+        self.right_scroll = int(np.clip(self.right_scroll, 0, max(0, self.right_height - h)))
+        x, y, w = left + 16, 12 - self.right_scroll, RIGHT_PANEL - 32
         for title, sliders in self.right_groups:
             self.screen.blit(self.bold.render(title, True, INK), (x, y))
             y += 21
@@ -439,6 +474,9 @@ class SliderApp(app.App):
         y = self.draw_rows([
             ("Slug length", f"{slug.length * 1e3:.0f} mm, travel {(sim.hi - sim.lo) * 1e3:.0f} mm"),
             ("Track", "hidden channel" if slug.hidden else "outside rail"),
+            ("Top speed, push", f"{act.max_speed * 1e3:.0f} mm/s, {act.stall_force * act.efficiency:.1f} N"),
+            ("Rotor feels like", f"{act.reflected_mass:.2f} kg at the slug"),
+            ("Swing can push slug", "no (self-locking)" if act.self_locking else "yes"),
             ("Winding", f"{act.resistance:.1f} Ω, stall {act.rated_voltage / act.resistance:.2f} A"),
         ], x, y + 21, w) + 7
         self.screen.blit(self.bold.render("Live", True, INK), (x, y))
@@ -446,13 +484,15 @@ class SliderApp(app.App):
             ("Slug driven by", self.source),
             ("Slug position", f"{(sim.s - sim.lo) * 1e3:.0f} of {(sim.hi - sim.lo) * 1e3:.0f} mm"),
             ("Slug speed", f"{sim.sdot * 1e3:+.0f} mm/s"),
-            ("Actuator force", "free" if self.voltage is None else f"{sim.actuator_force(self.voltage):+.2f} N"),
+            ("Motor force", "off" if self.voltage is None else f"{sim.actuator_force(self.voltage):+.2f} N"),
+            ("Transmission", "stuck" if sim.stuck else "moving"),
             ("Average power (10 s)", f"{self.power * 1e3:.0f} mW"),
             ("Energy above rest", f"{sim.energy_above_rest() * 1e3:.0f} mJ"),
             ("End-stop knocks", f"{sim.knocks}"),
         ]
         rows += [(f"Link {i + 1} speed", f"{w_ * 60 / (2 * np.pi):+.0f} rpm") for i, w_ in enumerate(sim.omega)]
-        self.draw_rows(rows, x, y + 21, w)
+        y = self.draw_rows(rows, x, y + 21, w)
+        self.right_height = y + self.right_scroll + 12
 
     def draw(self):
         self.draw_scene()
