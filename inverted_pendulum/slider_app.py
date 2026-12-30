@@ -3,7 +3,10 @@
 No pin is driven: a brass slug slides along one link and the swing responds, as a
 swing does to a child standing up and squatting. Move the slug with the arrow keys,
 or hold the left mouse button and move the mouse left and right, or press P to let
-the auto pump do it.
+the auto pump do it. U runs the swing-up policy (swingup.py).
+
+`python slider_app.py --built [pin]` loads the machine drawn in ../cad instead, with
+link 2 hung `pin` mm from its middle (0, 10, 20 or 30; default 30).
 """
 
 from collections import deque
@@ -23,6 +26,7 @@ from physics import LINK_WIDTH, MAX_LENGTH, MIN_LENGTH, Link
 from slider import (
     DRIVES, END_MARGIN, MAX_LINKS, SLUG_WIDTH, Pump, SlidingConfig, SlidingPendulum, servo_voltage,
 )
+from swingup import SwingUp
 
 DT = 2e-3  # 500 Hz, like a small microcontroller running the actuator
 MAX_FRAME = 0.05
@@ -44,6 +48,7 @@ class SliderApp(app.App):
         "← / →: push the slug toward tail / head",
         "Hold left click: mouse moves the slug",
         "P: auto pump   F: free slug   M: mouse mode",
+        "U: swing link 1 up to the top",
         "Space: pause   R: reset   H: hang   T: trail",
         "S: save",
     ]
@@ -61,6 +66,7 @@ class SliderApp(app.App):
         self.grab_mode = False  # mouse: False = left-right fader, True = drag the slug itself
         self.free_when_idle = False
         self.pumping = False
+        self.swing = None  # the swing-up policy, while it is on
         self.trail_on = True
         self.paused = False
         self.accumulator = 0.0
@@ -100,8 +106,16 @@ class SliderApp(app.App):
     def after_jump(self):
         self.hold = self.sim.s
         self.pump = Pump()
+        if self.swing:
+            self.swing = self.make_swing()
         self.trail.clear()
         self.power = 0.0
+
+    def make_swing(self):
+        try:
+            return SwingUp(self.sim)
+        except ValueError as e:
+            self.message, self.message_time = str(e).capitalize(), 3.0
 
     def set_count(self, value):
         n = int(round(value))
@@ -259,7 +273,11 @@ class SliderApp(app.App):
                 self.save()
             elif key == pygame.K_p:
                 self.pumping = not self.pumping
+                self.swing = None
                 self.pump = Pump()
+            elif key == pygame.K_u:
+                self.swing = None if self.swing else self.make_swing()
+                self.pumping = False
             elif key == pygame.K_f:
                 self.free_when_idle = not self.free_when_idle
             elif key == pygame.K_m:
@@ -321,6 +339,8 @@ class SliderApp(app.App):
         while self.accumulator >= DT:
             self.accumulator -= DT
             pump_target = self.pump.target(sim, DT) if self.pumping else None
+            if self.swing:
+                pump_target = self.swing.target(sim)
             if direction:
                 self.source, self.target = "arrow keys", None
                 self.voltage = rated * direction
@@ -328,8 +348,9 @@ class SliderApp(app.App):
             else:
                 if mouse is not None:
                     self.source, self.target = "mouse", mouse
-                elif self.pumping and pump_target is not None:
-                    self.source, self.target = "auto pump", pump_target
+                elif pump_target is not None:
+                    self.source = f"swing-up ({self.swing.mode})" if self.swing else "auto pump"
+                    self.target = pump_target
                 elif self.free_when_idle:
                     self.source, self.target = "free", None
                 else:
@@ -518,6 +539,7 @@ class SliderApp(app.App):
             ("Average power (10 s)", f"{self.power * 1e3:.0f} mW"),
             ("Energy above rest", f"{sim.energy_above_rest() * 1e3:.0f} mJ"),
             ("End-stop knocks", f"{sim.knocks}"),
+            ("Link 1 above hanging", f"{abs((sim.theta[0] % (2 * np.pi)) - np.pi) / np.pi * 180:.0f}\u00b0 of 180\u00b0"),
         ]
         return rows + [(f"Link {i + self.first_link} speed", f"{w * 60 / (2 * np.pi):+.0f} rpm")
                        for i, w in enumerate(sim.omega)]
@@ -530,6 +552,12 @@ class SliderApp(app.App):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 2:
-        sys.exit("usage: python slider_app.py [design.json]")
-    SliderApp(SlidingConfig.load(sys.argv[1]) if len(sys.argv) == 2 else SlidingConfig()).run()
+    args = sys.argv[1:]
+    if args[:1] == ["--built"] and len(args) <= 2:
+        from built import built
+        config = built(pin=float(args[1]) / 1e3 if len(args) == 2 else 0.03)
+    elif len(args) <= 1:
+        config = SlidingConfig.load(args[0]) if args else SlidingConfig()
+    else:
+        sys.exit("usage: python slider_app.py [design.json | --built [pin mm]]")
+    SliderApp(config).run()

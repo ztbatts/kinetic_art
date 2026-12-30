@@ -213,6 +213,42 @@ changing its period.
 - **Time step:** 2 ms, against 1 ms in the first simulator, so it keeps up in real
   time. The actuator's stiff electrical damping is integrated exactly.
 
+## Swing-up of the CAD machine
+
+    python slider_app.py --built 30
+
+or double-click `run_swingup.bat`, then press **U**. This loads the machine drawn in
+`../cad` (`built.py` reads its masses and lengths from `cad/dimensions.txt`) with
+link 2 hung 30 mm from its middle; give 0, 10 or 20 for the other holes.
+
+`swingup.py` pumps link 1 the way a child works a swing. Link 2 hangs from joint 2
+with the carriage below the pivot. The carriage slides up as link 1 passes the
+bottom and back down as link 1 turns round, each stroke centred on that moment by
+running a simple-pendulum model of link 1 half a stroke ahead. Above the energy
+that reaches the top it stops, and it pumps in reverse to shed any excess.
+
+In simulation, from a 3 degree push at 3.7 V:
+
+| Link 2 hung from | Stroke | Link 1 reaches the top after |
+|---|---|---|
+| 30 mm off its middle | 79 mm | about 26 s |
+| its middle | 36 mm | about 60 s |
+
+It still works with the carriage 10 g heavy, its centre 3 mm off the rail, or a
+quarter of the assumed joint friction. Known limits:
+
+* **Friction.** At four times the assumed joint friction (0.1 mN m s/rad, a guess)
+  the swing no longer grows from a small push. Measure the real bearings.
+* **It needs link 1's angle and speed,** which the planned electronics do not
+  measure yet.
+* **The energy estimate trusts the drawings.** If link 1's real balance is 0.8
+  instead of 0.9 it stops pumping short of the top.
+* **It does not balance at the top.** Holding link 1 upright with this layout
+  tolerates well under one degree of error, so link 1 pauses near the top and
+  comes back down, or goes over.
+
+`python -m unittest test_swingup` checks the above (about 80 s).
+
 ## Tilting sliding-mass pendulum (separate simulator)
 
 ```

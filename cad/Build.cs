@@ -19,6 +19,14 @@ static class P  // fixed sizes, mm
     public const double Flange = 3.5, Cap = 4, Spacer = 3;
     // Bracket: pivot at the origin, table top at y = -Rise
     public const double Rise = 35, Plate = 5, HouseLip = 1.5, HouseOd = 30;
+    // Link 2 is a rail, wide at the front. Link 3 (the carriage) rides on the front and its
+    // lips hook behind the 45 degree slopes, so it can slide but not lift off, turn or tip.
+    public const double Rail = 8, RailFront = 13, RailBack = 9.5, SlopeLo = 3, SlopeHi = 6.5;
+    public const double RackY = 6.5, RackWide = 4, RackFloor = 5, RackPitch = 5.9;  // rack's middle, width, seat and pitch line
+    public const double Depth = 14.8;     // carriage's front face to the rail's
+    public const double Ride = 0.2;       // gap between the carriage and the rail's face
+    public const double Shaft = 7;        // motor shaft to the rail's face
+    public const double Lid = 2;
 }
 
 public static partial class Build
@@ -29,7 +37,9 @@ public static partial class Build
     static readonly List<string> log = new List<string>();
     const double mm = 1e-3;
     static readonly string[] Prints = { "fit_test", "axle_long", "axle_short", "spacer_inner", "spacer_outer",
-                                        "cap", "link_2", "link_3", "bracket" };
+                                        "cap", "link_0", "link_1", "link_2", "link_3", "lid" };
+    static readonly string[] Bought = { "bearing_608", "screw_m3x30", "screw_m3x20", "screw_m3x8", "nut_m3", "rack", "pinion", "motor",
+                                        "cell", "controller", "driver", "switch" };
 
     // Equations in order, their values, and the dimensions they drive.
     static readonly List<string> equations = new List<string>();
@@ -55,6 +65,7 @@ public static partial class Build
         app.SetUserPreferenceDoubleValue(turn, 3 * Math.PI / 180);  // "Fine" is 10 degrees: too coarse for a press fit
         app.SetUserPreferenceDoubleValue(gap, 0.005 * mm);
         app.SetUserPreferenceToggle(ask, false);
+        app.CommandInProgress = true;  // much faster
         try
         {
             if (mode != "export")
@@ -63,20 +74,26 @@ public static partial class Build
                 Evaluate(sizes);
                 FitTest(); Axle("axle_long", 2 * P.Width + P.Spacer - 0.5); Axle("axle_short", P.Width - 0.5);
                 Ring("spacer_inner", P.Hub, 8.4, P.Spacer); Ring("spacer_outer", 21.8, 19, P.Spacer);
-                NutCap(); Link2(); Link3(); Bracket(); Bearing();
-                Screw(30); Screw(20); Nut();
+                NutCap(); Link1(); Link2(); Bracket(); Bearing();
+                Screw(30); Screw(20); Screw(8); Nut();
+                Carriage(); LidPlate(); Motor(); BoughtBlocks();
                 Assemble();
                 if (mode == "test") Trials();
             }
             if (mode != "test") Export();
         }
-        catch (Exception e) { log.Add("FAILED " + e); }
+        catch (Exception e)
+        {
+            log.Add("FAILED " + e);
+            if (asm != null && asm.GetPathName() == "") app.CloseDoc(asm.GetTitle());  // it would keep our parts open
+        }
         finally  // leave the user's settings as they were
         {
             app.SetUserPreferenceDoubleValue(turn, oldTurn);
             app.SetUserPreferenceDoubleValue(gap, oldGap);
             app.SetUserPreferenceIntegerValue(stl, quality);
             app.SetUserPreferenceToggle(ask, oldAsk);
+            app.CommandInProgress = false;
         }
         return string.Join("\n", log.ToArray());
     }
@@ -86,7 +103,7 @@ public static partial class Build
     {
         app.CloseDoc("two_axis_pendulum.SLDASM");
         foreach (string p in Prints) app.CloseDoc(p + ".SLDPRT");
-        foreach (string p in new[] { "bearing_608", "screw_m3x30", "screw_m3x20", "nut_m3" }) app.CloseDoc(p + ".SLDPRT");
+        foreach (string p in Bought) app.CloseDoc(p + ".SLDPRT");
     }
 
     // Let SolidWorks itself work out the variables, in a scratch part.
@@ -180,37 +197,140 @@ public static partial class Build
     }
 
     // Joint 1 is at the origin, joint 2 at +X and the counterweight at -X.
-    static void Link2()
+    static void Link1()
     {
-        New("link_2");
-        double t = N("thick"), arm = N("cw_arm"), length = N("link2_length");
-        Box("Bar", "-cw_arm", "-bar_half", "link2_length", "bar_half", "0", "thick");
-        Disc("Joint 2 boss", "link2_length", "boss", "0", "thick");
+        New("link_1");
+        double t = N("thick"), arm = N("cw_arm"), length = N("link1_length");
+        Box("Bar", "-cw_arm", "-bar_half", "link1_length", "bar_half", "0", "thick");
+        Disc("Joint 2 boss", "link1_length", "boss", "0", "thick");
         Disc("Counterweight", "-cw_arm", "boss", "0", "cw_height");
         double v = t * ((arm + length) * N("bar") + 2 * EndArea()) + (N("cw_height") - t) * Area(N("boss"));
-        v -= Pocket("Joint 2", "link2_length", "pocket_depth", "lead_from");
+        v -= Pocket("Joint 2", "link1_length", "pocket_depth", "lead_from");
         v -= Pocket("Counterweight", "-cw_arm", "cw_depth", "cw_lead_from");
         v -= PinHole("Joint 1", "0");
         Finish(v);
     }
 
-    static void Link3()
+    // The sliding mass's rail. Its front face is up, and the rack is glued into the slot.
+    static void Link2()
+    {
+        New("link_2");
+        Sketch("Right Plane");
+        double[][] section = { new[] { -P.RailBack, 0 }, new[] { P.RailBack, 0 }, new[] { P.RailBack, P.SlopeLo }, new[] { P.RailFront, P.SlopeHi },
+                               new[] { P.RailFront, P.Rail }, new[] { -P.RailFront, P.Rail }, new[] { -P.RailFront, P.SlopeHi }, new[] { -P.RailBack, P.SlopeLo } };
+        ISketchPoint[] corner = Poly(section, 0);
+        for (int i = 0; i < 8; i++) Across(corner[i], S(section[i][0]));
+        End("Rail", false, "-link2_half", "link2_length");
+        double v = (2 * P.RailBack * P.SlopeLo + (P.RailBack + P.RailFront) * (P.SlopeHi - P.SlopeLo) + 2 * P.RailFront * (P.Rail - P.SlopeHi)) * N("link2_length");
+        Box("Rack slot", "-rack_lo", S(-P.RackY - P.RackWide / 2 - 0.05), "rack_hi", S(-P.RackY + P.RackWide / 2 + 0.05), S(P.RackFloor), S(P.Rail - P.RackFloor), true);
+        v -= N("rack_length") * (P.RackWide + 0.1) * (P.Rail - P.RackFloor);
+        string[] at = { "0", "pin_1", "pin_2", "pin_3" };
+        for (int i = 0; i < 4; i++)
+        {
+            Cut("Pin " + i + " hole", at[i], "screw", "0", "5");
+            Cut("Pin " + i + " screw head", at[i], "head", "5", "3");
+            v -= Area(N("screw")) * 5 + Area(N("head")) * 3;
+        }
+        Cut("Stop hole tail", "-stop_at", "2.5", "0", S(P.Rail));
+        Cut("Stop hole head", "stop_at", "2.5", "0", S(P.Rail));
+        Finish(v - 2 * Area(2.5) * P.Rail);
+    }
+
+    // Origin on the pinion's axis; +X along the link, +Y across it. The front face is on
+    // the bed and +Z points at the link. Battery at -X, motor and pinion in the middle.
+    static void Carriage()
     {
         New("link_3");
-        Box("Bar", "-link3_half", "-bar_half", "link3_half", "bar_half", "0", "thick");
-        Disc("Tail", "-link3_half", "boss", "0", "thick");
-        Disc("Head", "link3_half", "boss", "0", "thick");
-        double v = N("thick") * (2 * N("link3_half") * N("bar") + 2 * EndArea());
-        v -= Pocket("Tail", "-link3_half", "pocket_depth", "lead_from");
-        v -= Pocket("Head", "link3_half", "pocket_depth", "lead_from");
-        string[] at = { "0", "pin_step", "pin_2", "pin_3" };
-        for (int i = 0; i < 4; i++) v -= PinHole("Pin " + i, at[i]);
+        double body = P.Depth - P.Ride, tip = P.Depth + 7.3, wide = P.Depth + P.Rail - P.SlopeHi, narrow = P.Depth + P.Rail - P.SlopeLo, len = N("carriage_length");
+        Box("Body", "-carriage_back", "-30.8", "12.65", "carriage_side", "0", S(body));
+        double v = len * (N("carriage_side") + 30.8) * body;
+        foreach (int side in new[] { -1, 1 })  // the lips that hook round the rail
+        {
+            string sign = side < 0 ? "-" : "";
+            Sketch("Right Plane");
+            ISketchPoint[] p = Poly(new[] { new[] { side * 16, body }, new[] { side * N("lip_in"), body }, new[] { side * N("lip_in"), wide },
+                                            new[] { side * N("lip_tip"), narrow }, new[] { side * N("lip_tip"), tip }, new[] { side * 16, tip } }, 0);
+            Across(p[1], sign + "lip_in"); Across(p[2], sign + "lip_in"); Across(p[3], sign + "lip_tip"); Across(p[4], sign + "lip_tip");
+            End(side < 0 ? "Lip left" : "Lip right", false, "-carriage_back", "carriage_length");
+            v += len * (16 * (tip - body) - N("lip_in") * (wide - body) - (N("lip_in") + N("lip_tip")) / 2 * (narrow - wide) - N("lip_tip") * (tip - narrow));
+        }
+        Box("Rack channel", "-carriage_back", "3.9", "12.65", "9.1", "11", S(body - 11), true);
+        Box("Encoder bay", "-7.1", "-28.8", "7.1", "-19.6", "0", "13.1", true);
+        Box("Motor bay", "-6.15", "-19.6", "6.15", "4.1", "0", "12.8", true);
+        Box("Pinion bay", "-5", "4.1", "5", "16.5", "0", "12.8", true);
+        Box("Driver bay", "-6.15", "16.5", "6.15", "cell_end", "0", "12.8", true);
+        v -= len * 5.2 * (body - 11) + 14.2 * 9.2 * 13.1 + 12.3 * 12.8 * (23.7 + N("driver_room")) + 10 * 12.4 * 12.8 - (10 * 5 + 12.3 * 0.2) * 1.8;
+        Sketch("Top Plane"); Circle("-cell_x", "cell_bore", 1, "cell_z");
+        End("Battery", true, "-28.8", "cell_room");
+        double r = N("cell_r"), z = N("cell_z");
+        v -= (r * r * (Math.PI / 2 + Math.Asin(z / r)) + z * Math.Sqrt(r * r - z * z)) * N("cell_room");
+        foreach (int y in new[] { -12, 18 })
+        {
+            Sketch("Front Plane"); Circle("9.4", "2.5", 2, y); End("Lid screw " + y, true, "0", "10");
+            v -= Area(2.5) * 10;
+        }
+        Finish(v);
+    }
+
+    // Holds the motor down and carries the controller. Front face on the bed.
+    static void LidPlate()
+    {
+        New("lid");
+        Box("Plate", "-8", "-18", "12.65", "22", "0", S(P.Lid));
+        Box("Pad", "-5.5", "-16", "5.5", "3", S(P.Lid), "2.6");
+        foreach (int y in new[] { -12, 18 })
+        { Sketch("Front Plane"); Circle("9.4", S(P.Screw), 2, y); End("Screw " + y, true, "0", S(P.Lid)); }
+        Finish(20.65 * 40 * P.Lid + 11 * 19 * 2.6 - 2 * Area(P.Screw) * P.Lid);
+    }
+
+    static void Motor()  // Pololu 5161, from its drawing. Shaft along +Z, connector at +Y.
+    {
+        New("motor");
+        Box("Gearbox", "-6", "-5", "6", "5", "-9", "9");
+        Box("Can", "-6", "-5", "6", "5", "-24", "15");
+        Box("Encoder", "-6.8", "-5", "6.8", "5", "-32.5", "8.5");
+        Box("Connector", "-4.8", "5", "4.8", "9", "-29.8", "3.7");
+        Disc("Boss", "0", "4", "0", "0.7"); Disc("Shaft", "0", "3", "0.7", "9.3");
+        double v = 120 * 24 + 136 * 8.5 + 9.6 * 4 * 3.7 + Area(4) * 0.7 + Area(3) * 9.3;
+        density = N("motor_mass") / v * 1e6;
+        Finish(v);
+    }
+
+    // Toothed parts are drawn to their pitch lines, so they just touch where they mesh.
+    static void BoughtBlocks()
+    {
+        New("rack");  // McMaster 2662N55 cut to length
+        Box("Rack", "-rack_lo", S(-P.RackWide / 2), "rack_hi", S(P.RackWide / 2), "0", S(P.RackPitch));
+        density = 1410;
+        Finish(N("rack_length") * P.RackWide * P.RackPitch);
+        New("pinion");  // McMaster 2662N312
+        Disc("Teeth", "0", "8", "0", "3"); Disc("Hub", "0", "6", "3", "4"); Cut("Bore", "0", "3", "0", "7");
+        double v = Area(8) * 3 + Area(6) * 4 - Area(3) * 7;
+        density = N("pinion_mass") / v * 1e6;
+        Finish(v);
+        New("cell");
+        Disc("Cell", "0", "cell_dia", "0", "cell_length");
+        v = Area(N("cell_dia")) * N("cell_length");
+        density = N("cell_mass") / v * 1e6;
+        Finish(v);
+        New("controller");  // Seeed XIAO ESP32C3; thickness is a guess that includes the USB socket
+        Box("Board", "-8.9", "-10.5", "8.9", "10.5", "0", "4.5");
+        density = N("electronics_mass") * 0.75 / (17.8 * 21 * 4.5) * 1e6;
+        Finish(17.8 * 21 * 4.5);
+        New("driver");  // Pololu 2990, standing on edge
+        Box("Board", "-5.1", "0", "5.1", "3", "0", "12.7");
+        density = N("electronics_mass") * 0.25 / (10.2 * 3 * 12.7) * 1e6;
+        Finish(10.2 * 3 * 12.7);
+        New("switch");  // Pololu 2810; where its slider sits is a guess
+        Box("Board", "-7.62", "-7.62", "7.62", "7.62", "0", "1.6"); Box("Slider", "-3.5", "4", "3.5", "7", "1.6", "0.94");
+        v = 15.24 * 15.24 * 1.6 + 7 * 3 * 0.94;
+        density = N("switch_mass") / v * 1e6;
         Finish(v);
     }
 
     static void Bracket()
     {
-        New("bracket");
+        New("link_0");
         const double w = 45, depth = 70, tongue = 8, rib = 6, up = 30, back = 45;
         double top = -P.Rise + tongue, house = 2 * P.Width + P.Spacer;
         Box("Plate", S(-w), S(-P.Rise - 25), S(w), "20", "0", S(P.Plate));
@@ -310,7 +430,7 @@ public static partial class Build
         if (Named(value)) pending.Add(new KeyValuePair<IDimension, string>(dim, value.TrimStart('-')));
     }
 
-    static void Box(string name, string x0, string y0, string x1, string y1, string from, string depth)
+    static void Box(string name, string x0, string y0, string x1, string y1, string from, string depth, bool cut = false)
     {
         Sketch("Front Plane");
         object[] lines = (object[])doc.SketchManager.CreateCornerRectangle(N(x0) * mm, N(y0) * mm, 0, N(x1) * mm, N(y1) * mm, 0);
@@ -327,16 +447,31 @@ public static partial class Build
                 Origin(true);
                 Drive(upright ? doc.AddHorizontalDimension2(a.X / 2, 0.03, 0) : doc.AddVerticalDimension2(0.03, a.Y / 2, 0), value);
             }
-        End(name, false, from, depth);
+        End(name, cut, from, depth);
+    }
+
+    // On the Right plane: the point's distance from the link's centre line follows a variable.
+    static void Across(ISketchPoint p, string value)
+    {
+        doc.SketchManager.AddToDB = false;
+        doc.ClearSelection2(true);
+        p.Select4(false, null); Origin(true);
+        double[] at = At(N(value) / 2, 40, 0);
+        object d = Math.Abs(p.X / mm - N(value)) < 1e-6 || Math.Abs(p.X / mm + N(value)) < 1e-6
+            ? doc.AddHorizontalDimension2(at[0], at[1], 0) : doc.AddVerticalDimension2(at[0], at[1], 0);
+        Drive(d, value);
+        doc.ClearSelection2(true);
     }
 
     static void Origin(bool append)
     { if (!doc.Extension.SelectByID2("Point1@Origin", "EXTSKETCHPOINT", 0, 0, 0, append, 0, null, 0)) throw new Exception("no origin"); }
 
     // A circle at (x, b): b is y on the Front plane (normal 2) or z on the Top plane (normal 1).
-    static void Circle(string x, string dia, int normal, double b)
+    static void Circle(string x, string dia, int normal, double b) { Circle(x, dia, normal, S(b)); }
+
+    static void Circle(string x, string dia, int normal, string b)
     {
-        double[] c = At(N(x), b, normal);
+        double[] c = At(N(x), N(b), normal);
         ISketchArc arc = (ISketchArc)doc.SketchManager.CreateCircleByRadius(c[0], c[1], 0, N(dia) / 2 * mm);
         if (arc == null) throw new Exception("circle");
         doc.SketchManager.AddToDB = false;
@@ -348,10 +483,14 @@ public static partial class Build
         doc.ClearSelection2(true);
         centre.Select4(false, null); Origin(true);
         if (N(x) == 0) { doc.SketchAddConstraints("sgCOINCIDENT"); return; }
-        doc.SketchAddConstraints("sgHORIZPOINTS2D");
+        if (N(b) == 0) doc.SketchAddConstraints("sgHORIZPOINTS2D");
         doc.ClearSelection2(true);
         centre.Select4(false, null); Origin(true);
         Drive(doc.AddHorizontalDimension2(c[0] / 2, -0.03, 0), x);
+        if (!Named(b)) return;
+        doc.ClearSelection2(true);
+        centre.Select4(false, null); Origin(true);
+        Drive(doc.AddVerticalDimension2(-0.04, c[1] / 2, 0), b);
     }
 
     static void Sketch(string on)
@@ -373,14 +512,18 @@ public static partial class Build
         return (double[])p.ArrayData;
     }
 
-    static void Poly(double[][] pts, int normal)
+    static ISketchPoint[] Poly(double[][] pts, int normal)  // returns the corners
     {
+        ISketchPoint[] corners = new ISketchPoint[pts.Length];
         for (int i = 0; i < pts.Length; i++)
         {
             double[] p = At(pts[i][0], pts[i][1], normal);
             double[] n = pts[(i + 1) % pts.Length]; double[] q = At(n[0], n[1], normal);
-            if (doc.SketchManager.CreateLine(p[0], p[1], 0, q[0], q[1], 0) == null) throw new Exception("line");
+            ISketchLine line = (ISketchLine)doc.SketchManager.CreateLine(p[0], p[1], 0, q[0], q[1], 0);
+            if (line == null) throw new Exception("line");
+            corners[i] = (ISketchPoint)line.GetStartPoint2();
         }
+        return corners;
     }
 
     // Extrude or cut the open sketch, starting `from` along the plane's normal.
@@ -414,6 +557,7 @@ public static partial class Build
 
     static void Record(IDimension d, string value)
     {
+        value = value.TrimStart('-');  // dimensions are sizes; the direction is already set
         if (d == null || Math.Abs(d.SystemValue - N(value) * mm) > 1e-9) throw new Exception("dimension for " + value);
         string[] full = d.FullName.Split('@');
         drives.Add(new[] { part, full[0] + "@" + full[1], value });
@@ -441,8 +585,10 @@ public static partial class Build
     {
         doc.ForceRebuild3(false);
         doc.Extension.SetUserPreferenceDouble((int)swUserPreferenceDoubleValue_e.swMaterialPropertyDensity, 0, density);
-        double[] rgb = part == "bracket" ? new[] { 0.55, 0.42, 0.32 } : part == "link_2" ? new[] { 0.72, 0.47, 0.30 }
-            : part == "link_3" ? new[] { 0.90, 0.75, 0.55 } : Array.IndexOf(Prints, part) >= 0 ? new[] { 0.85, 0.48, 0.22 }
+        double[] rgb = part == "link_0" ? new[] { 0.55, 0.42, 0.32 } : part == "link_1" ? new[] { 0.72, 0.47, 0.30 }
+            : part == "link_2" ? new[] { 0.90, 0.75, 0.55 } : part == "rack" ? new[] { 0.85, 0.68, 0.25 }
+            : part == "cell" ? new[] { 0.25, 0.50, 0.80 } : part == "controller" || part == "driver" ? new[] { 0.12, 0.42, 0.25 }
+            : part == "pinion" ? new[] { 0.95, 0.95, 0.92 } : Array.IndexOf(Prints, part) >= 0 ? new[] { 0.85, 0.48, 0.22 }
             : new[] { 0.72, 0.74, 0.77 };
         doc.MaterialPropertyValues = new[] { rgb[0], rgb[1], rgb[2], 1.0, 1.0, 0.2, 0.3, 0, 0 };
         int status;

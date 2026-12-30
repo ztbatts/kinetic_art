@@ -3,18 +3,27 @@
 ' Millimetres and grams. Text after an apostrophe is a comment.
 
 ' --- Change these ---
-"link2_length" = 150        ' between joint 1 and joint 2
-"link3_length" = 150        ' overall
-"counterbalance" = 0.9      ' turning moment of link 2's far side / its loaded side (link 3's side)
-"cw_bearings" = 4           ' spare 608s in the counterweight, 1 to 6
-"ballast_bearings" = 0      ' spare 608s in link 3's ends: 0, 1 (tail) or 2 (both)
-"print_density" = 0.75      ' g/cm3 as printed. Weigh link 3 and adjust until link3_mass agrees
-"thick" = 8                 ' both links
-"bar" = 18                  ' width of both links
-"boss" = 28                 ' round ends that hold bearings
-"pin_step" = 10             ' spacing of link 3's pin holes
+"link1_length" = 120        ' between joint 1 and joint 2
+"link2_length" = 150        ' overall
+"counterbalance" = 0.9      ' turning moment of link 1's far side / its loaded side (link 2's side)
+"cw_bearings" = 7           ' spare 608s in the counterweight, 1 to 7
+"print_density" = 0.75      ' g/cm3 as printed. Weigh link 2 and adjust until link2_mass agrees
+"thick" = 8                 ' link 1 (link 2's cross-section is fixed, to suit the rack)
+"bar" = 18                  ' width of link 1
+"boss" = 28                 ' link 1's round ends, which hold bearings
+"pin_step" = 10             ' link 2 hangs from its middle; three spare holes at this spacing
 "pocket" = 22.1             ' bearing press fit: pick from the fit test
 "pin_dia" = 7.9             ' printed axle in the bearing's 8 mm bore
+"slide_gap" = 0.25          ' each side, between link 3 (the carriage) and link 2's edges
+
+' --- The sliding mass. Weigh the real parts and correct these ---
+"cell_dia" = 14.4           ' 14500 lithium cell
+"cell_length" = 53
+"cell_mass" = 20
+"motor_mass" = 11
+"pinion_mass" = 0.3
+"electronics_mass" = 6      ' controller, motor driver and wiring
+"switch_mass" = 0.6
 
 ' --- Bought parts and hub details ---
 "bearing_mass" = 12
@@ -29,7 +38,8 @@
 "pocket_depth" = "thick" - "lip"
 "screw_depth" = "thick" - "head_depth"
 "bar_half" = "bar" / 2
-"link3_half" = ("link3_length" - "boss") / 2
+"link2_half" = "link2_length" / 2
+"pin_1" = "pin_step"
 "pin_2" = 2 * "pin_step"
 "pin_3" = 3 * "pin_step"
 "cw_depth" = "cw_bearings" * "bearing_w"
@@ -37,6 +47,28 @@
 "lead_dia" = "pocket" + 0.6
 "lead_from" = "thick" - 0.4
 "cw_lead_from" = "cw_height" - 0.4
+
+' Carriage. Its x = 0 is the pinion's axis; z = 0 is its front face, on the print bed.
+"cell_bore" = "cell_dia" + 0.3
+"cell_r" = "cell_bore" / 2
+"cell_x" = 8.15 + "cell_r"
+"cell_z" = 10.1 - "cell_r"
+"cell_room" = "cell_length" + 0.5
+"cell_end" = "cell_room" - 28.8
+"carriage_side" = "cell_end" + 2
+"carriage_back" = "cell_x" + "cell_r" + 2
+"carriage_length" = "carriage_back" + 12.65
+"driver_room" = "cell_end" - 16.5
+"lip_in" = 13 + "slide_gap"     ' round link 2's wide front
+"lip_tip" = 9.5 + "slide_gap"   ' hooked behind it
+
+' Travel, between two stop screws 4 mm from link 2's ends
+"stop_at" = "link2_half" - 4
+"reach" = "stop_at" - 2.75
+"travel" = 2 * "reach" - "carriage_length"
+"rack_lo" = "reach" - "carriage_back" + 5
+"rack_hi" = "reach" - 12.65 + 5  ' the rack ends 5 mm past the pinion at each stop
+"rack_length" = "rack_lo" + "rack_hi"
 
 ' Balance. Areas and first moments of the round ends beyond the end of the bar:
 "rho" = "print_density" / 1000
@@ -47,14 +79,21 @@
 "pocket_area" = 0.785398163397 * "pocket" ^ 2
 "rim_volume" = 0.785398163397 * ("lip_hole" ^ 2 * "lip" + ("lead_dia" ^ 2 - "pocket" ^ 2) * 0.4)
 "pin_volume" = 0.785398163397 * ("screw" ^ 2 * "screw_depth" + "head" ^ 2 * "head_depth")
-"link3_mass" = "rho" * ("thick" * 2 * ("link3_half" * "bar" + "end_area") - 2 * ("pocket_area" * "pocket_depth" + "rim_volume") - 4 * "pin_volume")
+"cell_cut" = "cell_r" ^ 2 * 1.570796326795 * (1 + arcsin("cell_z" / "cell_r") / arcsin(1)) + "cell_z" * sqr("cell_r" ^ 2 - "cell_z" ^ 2)
+"carriage_volume" = "carriage_length" * (("carriage_side" + 30.8) * 14.6 + 73.35 - 15 * "slide_gap" - 5.2 * 3.6) - "cell_cut" * "cell_room" - 7029.912 - 157.44 * "driver_room" + 94.428 - 98.1747704247
+"carriage_print" = "rho" * "carriage_volume"
+"lid_print" = "rho" * 2159.080774
+"rail_pin" = 0.785398163397 * ("screw" ^ 2 * 5 + "head" ^ 2 * 3)
+"link2_mass" = "rho" * (174.75 * "link2_length" - "rack_length" * 4.1 * 3 - 4 * "rail_pin" - 2 * 39.2699081699)
+"rack_mass" = "rack_length" * 4 * 5.9 * 0.00141  ' acetal
+"carriage_mass" = "carriage_print" + "lid_print" + "cell_mass" + "motor_mass" + "pinion_mass" + "electronics_mass" + "switch_mass" + 2.01
 "joint2_mass" = "bearing_mass" + 2.1 + "rho" * 854
-"at_joint2" = "joint2_mass" + "link3_mass" + "ballast_bearings" * "bearing_mass"
-"loaded_moment" = "rho" * ("thick" * ("bar" * "link2_length" ^ 2 / 2 + "end_area" * "link2_length" + "end_moment") - ("pocket_area" * "pocket_depth" + "rim_volume") * "link2_length") + "at_joint2" * "link2_length"
+"at_joint2" = "joint2_mass" + "link2_mass" + "rack_mass" + 2.01 + "carriage_mass"  ' 2.01 g: two M3 x 8 screws
+"loaded_moment" = "rho" * ("thick" * ("bar" * "link1_length" ^ 2 / 2 + "end_area" * "link1_length" + "end_moment") - ("pocket_area" * "pocket_depth" + "rim_volume") * "link1_length") + "at_joint2" * "link1_length"
 "cw_mass" = "rho" * ("thick" * "end_area" + ("cw_height" - "thick") * "boss_area" - "pocket_area" * "cw_depth" - "rim_volume") + "cw_bearings" * "bearing_mass"
 "bar_line" = "rho" * "thick" * "bar"
 "cw_arm" = (sqr("cw_mass" ^ 2 + 2 * "bar_line" * ("counterbalance" * "loaded_moment" - "rho" * "thick" * "end_moment")) - "cw_mass") / "bar_line"
 
 ' Checks: keep bed_need under 220 (printed corner to corner) and swing_gap above 3.
-"bed_need" = ("cw_arm" + "link2_length") / sqr(2) + "boss"
-"swing_gap" = "link2_length" + "cw_arm" - "boss" - "link3_half" - "pin_3"
+"bed_need" = ("cw_arm" + "link1_length") / sqr(2) + "boss"
+"swing_gap" = "link1_length" + "cw_arm" - "boss_r" - "link2_half" - 4
