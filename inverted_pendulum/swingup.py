@@ -61,6 +61,10 @@ class SwingUp:
         self.lifted = False
         self.mode = "pump"
 
+    @property
+    def label(self):
+        return f"swing-up ({self.mode})"
+
     def coming(self, sim, within):
         """Which of "bottom" or "end" link 1 reaches in the next `within` seconds,
         if either. The end is where it stops and turns back, or the top."""

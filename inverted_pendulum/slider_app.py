@@ -349,7 +349,7 @@ class SliderApp(app.App):
                 if mouse is not None:
                     self.source, self.target = "mouse", mouse
                 elif pump_target is not None:
-                    self.source = f"swing-up ({self.swing.mode})" if self.swing else "auto pump"
+                    self.source = self.swing.label if self.swing else "auto pump"
                     self.target = pump_target
                 elif self.free_when_idle:
                     self.source, self.target = "free", None

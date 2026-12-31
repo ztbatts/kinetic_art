@@ -300,3 +300,23 @@ default frame and tilt motor.
   the ground, and pin friction that depends on load. The last one matters for a
   real build: near flat, the links' weight rests sideways on their pins while
   gravity in the plane is at its weakest, so dry friction could stop the swing.
+
+## Two sliders
+
+`python twoslider_app.py` (or `run_twoslider.bat`) runs a second layout, modelled in
+`twoslider.py`. Link 2's pin rides a block that slides along link 1, and the slug
+slides along link 2 as before. Both links are pinned at their middles and carry equal
+weights in their ends, so with the block on joint 1 and the slug on joint 2 everything
+is balanced. Moving the block makes link 1 heavy on one side; moving the slug does the
+same to link 2.
+
+| Control | Does |
+|---|---|
+| Left / right arrows | Slug along link 2 |
+| Up / down arrows | Link 2's pin along link 1 |
+| Hold left click | Mouse left-right moves the slug, up-down moves the block |
+| 1, 2 | Auto spin link 1, link 2: the weight is held on the falling side |
+| Z | Send both sliders back to their balance points |
+
+This is the idealized wooden model with two "Rack 30:1" drives. The block's rail
+motor, its wiring and any clash between the links are not modelled.
